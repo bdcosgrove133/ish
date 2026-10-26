@@ -1,0 +1,8 @@
+{
+  "name": "iSH Web Terminal",
+  "description": "An interactive web-based terminal and Alpine Linux emulator replicating the core terminal, file system, package manager, and custom theme features of the iSH iOS app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
