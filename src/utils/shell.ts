@@ -1,6 +1,31 @@
 import { Package, VFileSystem, Process } from '../types';
-import { resolveAbsolutePath, getNode, createFileNode, createDirNode, deleteNode } from './fs';
+import { resolveAbsolutePath, getNode, createFileNode, createDirNode, deleteNode, ensureDirRecursive } from './fs';
 import { BUNDLE_ALIASES } from './bundles';
+import {
+  collectUserSnippets,
+  expandUserSnippetCommand,
+  upsertSnippetInFile,
+  removeSnippetFromFile,
+  getConfiguredSnippetFiles,
+  DEFAULT_SNIPPETS_PATH
+} from './snippets';
+import {
+  formatPsOutput,
+  killProcessByPid,
+  killProcessesByPattern,
+  spawnBackgroundProcess
+} from './processes';
+import { validateWalletAddress } from './walletValidator';
+import { DEFAULT_SHELL_ENV, expandShellVariables } from './zshrc';
+import {
+  KNOWN_4BYTE_SELECTORS,
+  computeSoliditySelector,
+  convertCryptoUnits,
+  decodeEvmCalldata,
+  keccak256Hex,
+  toEip55ChecksumAddress
+} from './cryptoResearch';
+import { formatBigIntUnits, parseDecimalUnitsToBigInt } from './walletConnector';
 
 export const INITIAL_PACKAGES: Package[] = [
   // Core & Base Utilities
@@ -88,6 +113,15 @@ export const INITIAL_PACKAGES: Package[] = [
     size: '420 KB'
   },
   {
+    name: 'wireshark-cli',
+    version: '4.2.4-r0',
+    description: 'Wireshark CLI network protocol analyzer (tshark, capinfos, dumpcap)',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['tshark', 'wireshark-cli', 'capinfos'],
+    size: '28.5 MB'
+  },
+  {
     name: 'whois',
     version: '5.5.20-r0',
     description: 'Intelligent RFC 3912 client for domain & IP WHOIS lookup',
@@ -149,6 +183,60 @@ export const INITIAL_PACKAGES: Package[] = [
     category: 'cybersecurity',
     commands: ['openssl'],
     size: '7.8 MB'
+  },
+  {
+    name: 'gnupg',
+    version: '2.4.4-r0',
+    description: 'GNU Privacy Guard (OpenPGP) encryption, decryption, and signing suite',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['gpg', 'gnupg'],
+    size: '6.2 MB'
+  },
+  {
+    name: 'hashcat',
+    version: '6.2.6-r1',
+    description: 'Advanced password recovery and cryptographic hash auditing utility',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['hashcat'],
+    size: '19.6 MB'
+  },
+  {
+    name: 'bitcoin-cli',
+    version: '26.0-r0',
+    description: 'Bitcoin Core JSON-RPC command-line client for node & mempool control',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['bitcoin-cli'],
+    size: '9.4 MB'
+  },
+  {
+    name: 'electrum',
+    version: '4.5.4-r0',
+    description: 'Lightweight Bitcoin SPV wallet CLI with BIP-39 & hardware support',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['electrum'],
+    size: '11.2 MB'
+  },
+  {
+    name: 'monero-wallet-cli',
+    version: '0.18.3.1-r0',
+    description: 'Monero (XMR) RingCT & stealth-address privacy wallet command-line interface',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['monero-wallet-cli'],
+    size: '18.1 MB'
+  },
+  {
+    name: 'foundry-cast',
+    version: '0.2.0-r0',
+    description: 'Foundry EVM Web3 Swiss-army knife (cast) for RPC calls, Keccak-256, ABI & Wei units',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['cast'],
+    size: '8.9 MB'
   },
   {
     name: 'strace',
@@ -341,6 +429,17 @@ export const ALPINE_LOGO_ASCII = `
 /__________\\    
 `;
 
+export interface LiveMetricsSnapshot {
+  cpu: number;
+  memoryUsedMb: number;
+  memoryTotalMb: number;
+  swapUsedMb: number;
+  swapTotalMb: number;
+  loadAvg: [number, number, number];
+  uptimeSeconds: number;
+  activeTask?: string;
+}
+
 export interface CommandResult {
   output: string;
   isError?: boolean;
@@ -349,6 +448,12 @@ export interface CommandResult {
   isClear?: boolean;
   launchRepl?: 'python' | 'js' | 'nano' | 'htop' | null;
   nanoTarget?: string;
+  openImportModal?: 'files' | 'paste' | 'url';
+  openFilePath?: string;
+  expandedCommand?: string;
+  appliedSnippets?: string[];
+  newEnv?: Record<string, string>;
+  sourcePath?: string;
 }
 
 // Tokenize bash command line supporting single and double quotes
@@ -379,8 +484,8 @@ function tokenizeCommandLine(cmd: string): string[] {
   return tokens;
 }
 
-// Split command line by operators (&& or |) while respecting quoted strings
-function splitByOperator(cmd: string, op: '&&' | '|'): string[] {
+// Split command line by operators (;, &&, or |) while respecting quoted strings
+function splitByOperator(cmd: string, op: ';' | '&&' | '|'): string[] {
   const parts: string[] = [];
   let current = '';
   let inDoubleQuote = false;
@@ -401,6 +506,9 @@ function splitByOperator(cmd: string, op: '&&' | '|'): string[] {
     } else if (!inDoubleQuote && !inSingleQuote && op === '|' && char === '|' && cmd[i + 1] !== '|' && cmd[i - 1] !== '|') {
       parts.push(current.trim());
       current = '';
+    } else if (!inDoubleQuote && !inSingleQuote && op === ';' && char === ';') {
+      parts.push(current.trim());
+      current = '';
     } else {
       current += char;
     }
@@ -411,49 +519,228 @@ function splitByOperator(cmd: string, op: '&&' | '|'): string[] {
   return parts;
 }
 
+function findUnquotedRedirection(cmd: string): {
+  actualCmdStr: string;
+  redirectFile: string | null;
+  isAppend: boolean;
+} {
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (ch === "'" && !inDoubleQuote) {
+      inSingleQuote = !inSingleQuote;
+    } else if (ch === '"' && !inSingleQuote) {
+      inDoubleQuote = !inDoubleQuote;
+    } else if (!inSingleQuote && !inDoubleQuote && ch === '>') {
+      const isAppend = cmd[i + 1] === '>';
+      const actualCmdStr = cmd.slice(0, i).trim();
+      const redirectFile = cmd.slice(i + (isAppend ? 2 : 1)).trim();
+      return { actualCmdStr, redirectFile, isAppend };
+    }
+  }
+  return { actualCmdStr: cmd, redirectFile: null, isAppend: false };
+}
+
 export function parseAndExecuteCommand(
   cmdStr: string,
   cwd: string,
   fs: VFileSystem,
-  installedPackages: string[]
+  installedPackages: string[],
+  metrics?: LiveMetricsSnapshot,
+  internalOpts?: { skipSnippetExpansion?: boolean; env?: Record<string, string> }
 ): CommandResult {
   const trimmed = cmdStr.trim();
   if (!trimmed) {
     return { output: '' };
   }
 
-  // 1. Handle command chaining: `cmd1 && cmd2`
-  const andParts = splitByOperator(trimmed, '&&');
-  if (andParts.length > 1) {
+  let currentEnv: Record<string, string> = internalOpts?.env || DEFAULT_SHELL_ENV;
+  let effectiveCmd = trimmed;
+  let appliedSnippets: string[] | undefined;
+
+  if (!internalOpts?.skipSnippetExpansion) {
+    const expansion = expandUserSnippetCommand(trimmed, fs, getConfiguredSnippetFiles());
+    if (expansion.matchedNames.length > 0 && expansion.expanded) {
+      effectiveCmd = expansion.expanded;
+      appliedSnippets = expansion.matchedNames;
+    }
+  }
+
+  const withExpansionMeta = (result: CommandResult): CommandResult => {
+    if (!appliedSnippets || appliedSnippets.length === 0) {
+      return result;
+    }
+    return {
+      ...result,
+      expandedCommand: effectiveCmd,
+      appliedSnippets
+    };
+  };
+
+  // -1. Handle POSIX heredoc blocks such as `cat << 'EOF' > file\n...\nEOF`
+  const heredocMatch = effectiveCmd.match(
+    /^cat\s+<<\s*['"]?([A-Za-z0-9_]+)['"]?\s*(>>?)\s*(\S+)\r?\n([\s\S]*?)\r?\n\1(?:\r?\n([\s\S]*))?$/
+  );
+  if (heredocMatch) {
+    const marker = heredocMatch[1];
+    const isAppend = heredocMatch[2] === '>>';
+    const targetFile = heredocMatch[3];
+    const bodyText = heredocMatch[4];
+    const trailingCmd = (heredocMatch[5] || '').trim();
+    const expandedTarget = targetFile.startsWith('~/')
+      ? `/home/root/${targetFile.slice(2)}`
+      : targetFile;
+    const absPath = resolveAbsolutePath(cwd, expandedTarget);
+    let nextContent = bodyText + '\n';
+    if (isAppend) {
+      const prevNode = getNode(fs, absPath);
+      if (prevNode && prevNode.type === 'file') {
+        nextContent = (prevNode.content || '') + nextContent;
+      }
+    }
+    const writeRes = createFileNode(fs, cwd, expandedTarget, nextContent);
+    if (writeRes.error) {
+      return withExpansionMeta({ output: writeRes.error, isError: true });
+    }
+    let outMsg = `[wrote ${bodyText.length} bytes to ${expandedTarget} via <<${marker}]`;
+    let nextFs = writeRes.fs;
+    let nextCwd = cwd;
+    let nextEnv = currentEnv;
+    let hadErr = false;
+    if (trailingCmd) {
+      const trailRes = parseAndExecuteCommand(trailingCmd, nextCwd, nextFs, installedPackages, metrics, {
+        skipSnippetExpansion: true,
+        env: nextEnv
+      });
+      if (trailRes.output) outMsg += '\n' + trailRes.output;
+      if (trailRes.newFs) nextFs = trailRes.newFs;
+      if (trailRes.newCwd) nextCwd = trailRes.newCwd;
+      if (trailRes.newEnv) nextEnv = trailRes.newEnv;
+      if (trailRes.isError) hadErr = true;
+    }
+    return withExpansionMeta({
+      output: outMsg,
+      isError: hadErr,
+      newFs: nextFs,
+      newCwd: nextCwd,
+      newEnv: nextEnv !== currentEnv ? nextEnv : undefined
+    });
+  }
+
+  // 0. Handle semicolon sequencing: `cmd1; cmd2`
+  const semiParts = splitByOperator(effectiveCmd, ';');
+  if (semiParts.length > 1) {
     let accumulatedOutput = '';
     let currentFs = fs;
     let currentCwd = cwd;
+    let workingEnv = currentEnv;
+    let hadError = false;
+    let pendingImportModal: 'files' | 'paste' | 'url' | undefined;
+    let pendingOpenFilePath: string | undefined;
 
-    for (const part of andParts) {
-      const res = parseAndExecuteCommand(part, currentCwd, currentFs, installedPackages);
+    for (const part of semiParts) {
+      const res = parseAndExecuteCommand(part, currentCwd, currentFs, installedPackages, metrics, {
+        skipSnippetExpansion: true,
+        env: workingEnv
+      });
       if (res.output) {
         accumulatedOutput += (accumulatedOutput ? '\n' : '') + res.output;
       }
       if (res.newFs) currentFs = res.newFs;
       if (res.newCwd) currentCwd = res.newCwd;
-      if (res.isError) {
-        return { output: accumulatedOutput, isError: true, newFs: currentFs, newCwd: currentCwd };
-      }
+      if (res.newEnv) workingEnv = res.newEnv;
+      if (res.isError) hadError = true;
+      if (res.openImportModal) pendingImportModal = res.openImportModal;
+      if (res.openFilePath) pendingOpenFilePath = res.openFilePath;
       if (res.launchRepl) {
-        return { ...res, output: accumulatedOutput, newFs: currentFs, newCwd: currentCwd };
+        return withExpansionMeta({
+          ...res,
+          output: accumulatedOutput,
+          newFs: currentFs,
+          newCwd: currentCwd,
+          newEnv: workingEnv !== currentEnv ? workingEnv : undefined,
+          openImportModal: pendingImportModal,
+          openFilePath: pendingOpenFilePath
+        });
       }
     }
-    return { output: accumulatedOutput, newFs: currentFs, newCwd: currentCwd };
+    return withExpansionMeta({
+      output: accumulatedOutput,
+      isError: hadError,
+      newFs: currentFs,
+      newCwd: currentCwd,
+      newEnv: workingEnv !== currentEnv ? workingEnv : undefined,
+      openImportModal: pendingImportModal,
+      openFilePath: pendingOpenFilePath
+    });
+  }
+
+  // 1. Handle command chaining: `cmd1 && cmd2`
+  const andParts = splitByOperator(effectiveCmd, '&&');
+  if (andParts.length > 1) {
+    let accumulatedOutput = '';
+    let currentFs = fs;
+    let currentCwd = cwd;
+    let workingEnv = currentEnv;
+    let pendingImportModal: 'files' | 'paste' | 'url' | undefined;
+    let pendingOpenFilePath: string | undefined;
+
+    for (const part of andParts) {
+      const res = parseAndExecuteCommand(part, currentCwd, currentFs, installedPackages, metrics, {
+        skipSnippetExpansion: true,
+        env: workingEnv
+      });
+      if (res.output) {
+        accumulatedOutput += (accumulatedOutput ? '\n' : '') + res.output;
+      }
+      if (res.newFs) currentFs = res.newFs;
+      if (res.newCwd) currentCwd = res.newCwd;
+      if (res.newEnv) workingEnv = res.newEnv;
+      if (res.openImportModal) pendingImportModal = res.openImportModal;
+      if (res.openFilePath) pendingOpenFilePath = res.openFilePath;
+      if (res.isError) {
+        return withExpansionMeta({
+          output: accumulatedOutput,
+          isError: true,
+          newFs: currentFs,
+          newCwd: currentCwd,
+          newEnv: workingEnv !== currentEnv ? workingEnv : undefined
+        });
+      }
+      if (res.launchRepl) {
+        return withExpansionMeta({
+          ...res,
+          output: accumulatedOutput,
+          newFs: currentFs,
+          newCwd: currentCwd,
+          newEnv: workingEnv !== currentEnv ? workingEnv : undefined,
+          openImportModal: pendingImportModal,
+          openFilePath: pendingOpenFilePath
+        });
+      }
+    }
+    return withExpansionMeta({
+      output: accumulatedOutput,
+      newFs: currentFs,
+      newCwd: currentCwd,
+      newEnv: workingEnv !== currentEnv ? workingEnv : undefined,
+      openImportModal: pendingImportModal,
+      openFilePath: pendingOpenFilePath
+    });
   }
 
   // 2. Handle pipes: `cmd1 | cmd2`
-  const pipeParts = splitByOperator(trimmed, '|');
+  const pipeParts = splitByOperator(effectiveCmd, '|');
   if (pipeParts.length > 1) {
     const leftCmd = pipeParts[0];
     const rightCmd = pipeParts[1];
-    const leftRes = parseAndExecuteCommand(leftCmd, cwd, fs, installedPackages);
+    const leftRes = parseAndExecuteCommand(leftCmd, cwd, fs, installedPackages, metrics, {
+      skipSnippetExpansion: true,
+      env: currentEnv
+    });
     if (leftRes.isError) {
-      return leftRes;
+      return withExpansionMeta(leftRes);
     }
 
     const rightTokens = tokenizeCommandLine(rightCmd);
@@ -461,60 +748,62 @@ export function parseAndExecuteCommand(
 
     if (rightTool === 'jq') {
       if (!installedPackages.includes('jq')) {
-        return { output: 'sh: jq: not found (Try: apk add jq or apk add devops)', isError: true };
+        return withExpansionMeta({ output: 'sh: jq: not found (Try: apk add jq or apk add devops)', isError: true });
       }
       try {
         const parsed = JSON.parse(leftRes.output.trim());
-        return {
+        return withExpansionMeta({
           output: JSON.stringify(parsed, null, 2),
           newFs: leftRes.newFs,
-          newCwd: leftRes.newCwd
-        };
+          newCwd: leftRes.newCwd,
+          newEnv: leftRes.newEnv
+        });
       } catch {
-        return {
+        return withExpansionMeta({
           output: leftRes.output,
           newFs: leftRes.newFs,
-          newCwd: leftRes.newCwd
-        };
+          newCwd: leftRes.newCwd,
+          newEnv: leftRes.newEnv
+        });
       }
     } else if (rightTool === 'grep') {
       const term = rightTokens[1] || '';
       const lines = leftRes.output.split('\n').filter(l => l.toLowerCase().includes(term.toLowerCase()));
-      return { output: lines.join('\n'), newFs: leftRes.newFs, newCwd: leftRes.newCwd };
+      return withExpansionMeta({ output: lines.join('\n'), newFs: leftRes.newFs, newCwd: leftRes.newCwd, newEnv: leftRes.newEnv });
     } else if (rightTool === 'strings') {
       const lines = (leftRes.output.match(/[A-Za-z0-9_./\-]{4,}/g) || []).slice(0, 30);
-      return { output: lines.join('\n'), newFs: leftRes.newFs, newCwd: leftRes.newCwd };
+      return withExpansionMeta({ output: lines.join('\n'), newFs: leftRes.newFs, newCwd: leftRes.newCwd, newEnv: leftRes.newEnv });
     }
-    return leftRes;
+    return withExpansionMeta(leftRes);
   }
 
-  // 3. Handle Redirection: e.g. "echo hello > file.txt" or "echo hello >> file.txt"
-  let redirectFile: string | null = null;
-  let isAppend = false;
-  let actualCmdStr = trimmed;
-
-  // Check if redirection operator is present
-  if (trimmed.includes('>>')) {
-    const idx = trimmed.indexOf('>>');
-    actualCmdStr = trimmed.substring(0, idx).trim();
-    redirectFile = trimmed.substring(idx + 2).trim();
-    isAppend = true;
-  } else if (trimmed.includes('>')) {
-    const idx = trimmed.indexOf('>');
-    actualCmdStr = trimmed.substring(0, idx).trim();
-    redirectFile = trimmed.substring(idx + 1).trim();
-    isAppend = false;
+  // 2.5 Handle trailing background operator `&` (outside quotes, not `&&`)
+  if (/[^&]\s*&\s*$/.test(effectiveCmd) && !internalOpts?.skipSnippetExpansion) {
+    const cleanBgCmd = effectiveCmd.replace(/\s*&\s*$/, '').trim();
+    const spawned = spawnBackgroundProcess(cleanBgCmd);
+    return withExpansionMeta({
+      output: `[1] ${spawned.pid} ${spawned.command} (running in background)`
+    });
   }
+
+  // 3. Handle Redirection: e.g. "echo hello > file.txt" or "echo hello >> file.txt" (outside quotes)
+  const { actualCmdStr, redirectFile, isAppend } = findUnquotedRedirection(effectiveCmd);
+
+  // Expand environment variables unless defining an alias/snippet macro
+  const shouldExpandEnv = !/^alias\b/.test(actualCmdStr.trim());
+  const expandedCmdStr = shouldExpandEnv
+    ? expandShellVariables(actualCmdStr, currentEnv)
+    : actualCmdStr;
 
   // Parse arguments with quotes preserved
-  const args = tokenizeCommandLine(actualCmdStr);
+  const args = tokenizeCommandLine(expandedCmdStr);
   const commandName = args[0];
 
   // If redirecting, intercept standard output and write into VFS
   if (redirectFile) {
-    const runRes = executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages);
+    const runRes = executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages, metrics, expandedCmdStr, currentEnv);
     if (runRes.isError) {
-      return runRes;
+      return withExpansionMeta(runRes);
     }
 
     const targetAbsPath = resolveAbsolutePath(cwd, redirectFile);
@@ -530,16 +819,19 @@ export function parseAndExecuteCommand(
 
     const writeRes = createFileNode(fs, cwd, redirectFile, newContent);
     if (writeRes.error) {
-      return { output: writeRes.error, isError: true };
+      return withExpansionMeta({ output: writeRes.error, isError: true });
     }
 
-    return {
+    return withExpansionMeta({
       output: '',
-      newFs: writeRes.fs
-    };
+      newFs: writeRes.fs,
+      newEnv: runRes.newEnv
+    });
   }
 
-  return executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages);
+  return withExpansionMeta(
+    executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages, metrics, expandedCmdStr, currentEnv)
+  );
 }
 
 function executeBasicCommand(
@@ -547,8 +839,28 @@ function executeBasicCommand(
   args: string[],
   cwd: string,
   fs: VFileSystem,
-  installedPackages: string[]
+  installedPackages: string[],
+  metrics?: LiveMetricsSnapshot,
+  rawLine?: string,
+  env: Record<string, string> = DEFAULT_SHELL_ENV
 ): CommandResult {
+  // Handle inline variable assignment `VAR=VALUE`
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(cmdName)) {
+    const eqIdx = cmdName.indexOf('=');
+    const varName = cmdName.slice(0, eqIdx);
+    let val = cmdName.slice(eqIdx + 1);
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    return {
+      output: '',
+      newEnv: { ...env, [varName]: val }
+    };
+  }
+
   switch (cmdName) {
     case 'help':
       return {
@@ -561,8 +873,15 @@ function executeBasicCommand(
   - mkdir <dir>  Create a directory
   - rm [-rf]     Remove files or directories
   - echo <msg>   Print message (supports redirection: >, >>)
+  - import [mode] Open Quick File Import Hub (modes: files | paste | url)
+  - alias [k=v]  List or define persistent bash aliases in ~/.ish_snippets
+  - unalias <k>  Remove a defined alias or macro shortcut
+  - snippets     List active User Snippets & macros ('snippets edit' opens file)
   - uname [-a]   Print system information
   - uptime       Display system uptime
+  - ps [aux]     List active running processes
+  - kill <pid>   Terminate a process by PID
+  - pkill <pat>  Terminate matching background processes
   - whoami       Print active user name (root)
   - clear        Clear the terminal screen
   - ping <host>  Simulate continuous ping to host
@@ -570,6 +889,7 @@ function executeBasicCommand(
   
 Alpine Package Manager:
   - apk update              Update list of available packages
+  - apk upgrade             Upgrade currently installed packages
   - apk add <package-name>  Install virtual packages (e.g., neofetch, htop, python3, fortune, figlet)
   - apk del <package-name>  Uninstall packages
   - apk info                List installed packages
@@ -580,24 +900,132 @@ Installed Utilities:
   - python3   Launch Python REPL shell (requires apk installation)
   - fortune   Print an adage (requires apk installation)
   - figlet    Display large ASCII text (requires apk installation)
+
+Cryptocurrency & Web3 Research:
+  - wallet    MetaMask/Web3 wallet, portfolio, ERC-20 tokens, tx/block forensics & transfers
+  - crypto    Market intel, cross-chain gas, BTC/EVM/SOL explorer, Keccak-256, ABI decode & BIP-39
+  - cast      Foundry-compatible EVM CLI (block-number, gas-price, call, sig, keccak, from-wei)
 `
       };
 
     case 'clear':
       return { output: '', isClear: true };
 
+    case 'wallet':
+    case 'metamask': {
+      const sub = (args[0] || (cmdName === 'metamask' ? 'status' : 'connect')).toLowerCase();
+      if (sub === 'help' || sub === '--help' || sub === '-h') {
+        return {
+          output: `MetaMask / Web3 Wallet CLI:
+  wallet status              Show connected MetaMask address, chain, balance & $WALLET
+  wallet connect [address]   Connect MetaMask extension, or link a 0x/BTC/SOL address directly
+  wallet watch <address>     Link a Watch-Only address for live RPC balance & $WALLET
+  wallet disconnect          Unlink active wallet and clear $WALLET shell variables
+  wallet balance [address]   Query live on-chain balance via MetaMask / RPC
+  wallet portfolio [0x_addr] Scan multi-chain EVM balances & ERC-20 token holdings
+  wallet tokens [0x] [erc20] Query preset or custom ERC-20 contract balances
+  wallet inspect <0x_addr>   EOA vs smart contract bytecode, EIP-55 checksum & nonce check
+  wallet nonce [0x_addr]     Check confirmed vs pending transaction nonce
+  wallet tx <hash> [chain]   Inspect live EVM tx receipt or Bitcoin TXID
+  wallet block [ref] [chain] Inspect live EVM block header, gas utilization & baseFee
+  wallet gas                 Cross-chain EVM Gwei + Bitcoin mempool sat/vB fee tracker
+  wallet decode <0x_data>    Decode 4-byte EVM method selector & 32-byte ABI words
+  wallet accounts [switch]   List accounts or trigger MetaMask account selector
+  wallet chain <network>     Switch EVM chain (mainnet|base|arbitrum|optimism|polygon|bsc|sepolia)
+  wallet sign <message>      Prompt MetaMask personal_sign cryptographic signature
+  wallet rpc <method> [json] Run live JSON-RPC call (e.g. wallet rpc eth_blockNumber)
+  wallet send <to> <amt|max> Send native ETH/POL/BNB or max sweep via MetaMask
+  wallet transfer [to]       Open Transfer Funds panel (optionally prefilled)
+  wallet env                 Print linked $WALLET / $METAMASK_ADDRESS shell variables
+  wallet seeds               Open Seed Search & Local Vault
+
+Tip: "metamask <cmd>" aliases "wallet <cmd>". Run "crypto --help" & "cast --help" for more.`
+        };
+      }
+
+      if (sub === 'env') {
+        const walletKeys = [
+          'WALLET',
+          'METAMASK_ADDRESS',
+          'ETH_ADDRESS',
+          'WALLET_PROVIDER',
+          'WALLET_CHAIN',
+          'WALLET_CHAIN_ID',
+          'WALLET_SYMBOL',
+          'WALLET_BALANCE',
+          'EVM_RPC_URL'
+        ];
+        const lines = walletKeys
+          .filter(k => Boolean(env[k]))
+          .map(k => `  ${k.padEnd(18)}= ${env[k]}`);
+        if (lines.length === 0) {
+          return {
+            output:
+              'No wallet linked to shell environment yet.\nRun "wallet connect" or click "Connect Wallet" to link $WALLET and $METAMASK_ADDRESS.'
+          };
+        }
+        return {
+          output: `Linked Wallet Shell Variables:\n${lines.join('\n')}`
+        };
+      }
+
+      if (sub === 'status') {
+        if (!env.WALLET) {
+          return {
+            output:
+              'No MetaMask or Web3 wallet connected yet.\nRun "wallet connect" or "metamask connect" to link your wallet.'
+          };
+        }
+        return {
+          output: [
+            `Provider : ${env.WALLET_PROVIDER || 'Browser Wallet'}`,
+            `Network  : ${env.WALLET_CHAIN || 'EVM'}${env.WALLET_CHAIN_ID ? ` (${env.WALLET_CHAIN_ID})` : ''}`,
+            `Address  : ${env.WALLET}`,
+            `Balance  : ${env.WALLET_BALANCE ? `${env.WALLET_BALANCE} ${env.WALLET_SYMBOL || ''}`.trim() : 'fetching...'}`,
+            `Shell Env: $WALLET & $METAMASK_ADDRESS exported`
+          ].join('\n')
+        };
+      }
+
+      const tab =
+        sub === 'transfer' || sub === 'send' || sub === 'sweep'
+          ? 'transfer'
+          : sub === 'seeds' || sub === 'seed' || sub === 'vault'
+          ? 'seeds'
+          : 'connect';
+      const destArg = args[1] && !args[1].startsWith('-') ? args[1] : undefined;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('ish:open-wallet-modal', { detail: { tab, destAddress: destArg } })
+        );
+      }
+      return {
+        output:
+          tab === 'transfer'
+            ? `Opening Wallet Transfer Funds panel${destArg ? ` (destination: ${destArg})` : ''}...`
+            : tab === 'seeds'
+            ? 'Opening Seed Search & Local Vault...'
+            : 'Opening Connect Wallet & MetaMask Hub...'
+      };
+    }
+
     case 'pwd':
       return { output: cwd };
 
     case 'cd': {
-      const target = args[0] || '/root';
+      let target = args[0] || '/root';
+      if (target === '~') {
+        target = '/home/root';
+      } else if (target.startsWith('~/')) {
+        target = `/home/root/${target.slice(2)}`;
+      }
       const targetPath = resolveAbsolutePath(cwd, target);
       const node = getNode(fs, targetPath);
       if (!node) {
-        return { output: `cd: can't cd to ${target}: No such file or directory`, isError: true };
+        return { output: `cd: can't cd to ${args[0] || '/root'}: No such file or directory`, isError: true };
       }
       if (node.type !== 'dir') {
-        return { output: `cd: can't cd to ${target}: Not a directory`, isError: true };
+        return { output: `cd: can't cd to ${args[0] || '/root'}: Not a directory`, isError: true };
       }
       return { output: '', newCwd: targetPath };
     }
@@ -678,46 +1106,67 @@ Installed Utilities:
     }
 
     case 'll': // Alias
-      return executeBasicCommand('ls', ['-la'], cwd, fs, installedPackages);
+      return executeBasicCommand('ls', ['-la'], cwd, fs, installedPackages, metrics);
 
     case 'cat': {
       if (args.length === 0) {
         return { output: 'cat: missing filename', isError: true };
       }
-      const target = args[0];
-      const targetPath = resolveAbsolutePath(cwd, target);
-      const node = getNode(fs, targetPath);
-      if (!node) {
-        return { output: `cat: ${target}: No such file or directory`, isError: true };
+      const outChunks: string[] = [];
+      for (const target of args) {
+        const expanded = target === '~' ? '/home/root' : target.startsWith('~/') ? `/home/root/${target.slice(2)}` : target;
+        const targetPath = resolveAbsolutePath(cwd, expanded);
+        const node = getNode(fs, targetPath);
+        if (!node) {
+          return { output: `cat: ${target}: No such file or directory`, isError: true };
+        }
+        if (node.type === 'dir') {
+          return { output: `cat: ${target}: Is a directory`, isError: true };
+        }
+        outChunks.push(node.content || '');
       }
-      if (node.type === 'dir') {
-        return { output: `cat: ${target}: Is a directory`, isError: true };
-      }
-      return { output: node.content || '' };
+      return { output: outChunks.join('\n') };
     }
 
     case 'touch': {
       if (args.length === 0) {
         return { output: 'touch: missing filename', isError: true };
       }
-      const target = args[0];
-      const res = createFileNode(fs, cwd, target, '');
-      if (res.error) {
-        return { output: res.error, isError: true };
+      let nextFs = fs;
+      for (const target of args) {
+        const res = createFileNode(nextFs, cwd, target, '');
+        if (res.error) {
+          return { output: res.error, isError: true };
+        }
+        nextFs = res.fs;
       }
-      return { output: '', newFs: res.fs };
+      return { output: '', newFs: nextFs };
     }
 
     case 'mkdir': {
-      if (args.length === 0) {
+      const createParents = args.includes('-p');
+      const dirTargets = args.filter(a => !a.startsWith('-'));
+      if (dirTargets.length === 0) {
         return { output: 'mkdir: missing directory name', isError: true };
       }
-      const target = args[0];
-      const res = createDirNode(fs, cwd, target);
-      if (res.error) {
-        return { output: res.error, isError: true };
+      let nextFs = fs;
+      for (const target of dirTargets) {
+        if (createParents) {
+          const absTarget = resolveAbsolutePath(cwd, target);
+          const res = ensureDirRecursive(nextFs, absTarget, true);
+          if (res.error) {
+            return { output: res.error, isError: true };
+          }
+          nextFs = res.fs;
+        } else {
+          const res = createDirNode(nextFs, cwd, target);
+          if (res.error) {
+            return { output: res.error, isError: true };
+          }
+          nextFs = res.fs;
+        }
       }
-      return { output: '', newFs: res.fs };
+      return { output: '', newFs: nextFs };
     }
 
     case 'rm': {
@@ -753,10 +1202,109 @@ Installed Utilities:
     }
 
     case 'whoami':
-      return { output: 'root' };
+      return { output: env?.USER || 'root' };
 
     case 'uptime': {
-      return { output: ' 22:52:52 up 1:24,  1 user,  load average: 0.05, 0.03, 0.01' };
+      const upSec = metrics?.uptimeSeconds ?? 5040;
+      const hrs = Math.floor(upSec / 3600);
+      const mins = Math.floor((upSec % 3600) / 60);
+      const timeNow = new Date().toTimeString().slice(0, 8);
+      const loads = (metrics?.loadAvg ?? [0.05, 0.03, 0.01]).map(n => n.toFixed(2)).join(', ');
+      return { output: ` ${timeNow} up ${hrs}:${String(mins).padStart(2, '0')},  1 user,  load average: ${loads}` };
+    }
+
+    case 'free': {
+      const total = metrics?.memoryTotalMb ?? 512;
+      const used = Math.round(metrics?.memoryUsedMb ?? 132);
+      const buffCache = 34;
+      const shared = 8;
+      const freeMem = Math.max(12, total - used - buffCache);
+      const avail = Math.max(freeMem, total - used);
+      const swapTotal = metrics?.swapTotalMb ?? 128;
+      const swapUsed = Math.round(metrics?.swapUsedMb ?? 4);
+      const swapFree = Math.max(0, swapTotal - swapUsed);
+      const pad = (val: number) => String(val).padStart(11);
+
+      return {
+        output: `               total        used        free      shared  buff/cache   available
+Mem:     ${pad(total)}${pad(used)}${pad(freeMem)}${pad(shared)}${pad(buffCache)}${pad(avail)}
+Swap:    ${pad(swapTotal)}${pad(swapUsed)}${pad(swapFree)}`
+      };
+    }
+
+    case 'ps': {
+      const cpuPct = metrics?.cpu ?? 6.4;
+      return {
+        output: formatPsOutput(cpuPct)
+      };
+    }
+
+    case 'kill': {
+      const pidTokens = args.filter(a => !a.startsWith('-'));
+      if (pidTokens.length === 0) {
+        return { output: 'kill: usage: kill [-9] <pid...>', isError: true };
+      }
+      const isForce = args.includes('-9') || args.includes('-KILL') || args.includes('-SIGKILL');
+      const messages: string[] = [];
+      let hadError = false;
+      for (const tok of pidTokens) {
+        const pidNum = parseInt(tok, 10);
+        if (Number.isNaN(pidNum) || pidNum <= 0) {
+          messages.push(`kill: invalid pid '${tok}'`);
+          hadError = true;
+          continue;
+        }
+        const killRes = killProcessByPid(pidNum, isForce);
+        if (!killRes.ok) {
+          messages.push(killRes.error || `kill: failed on PID ${pidNum}`);
+          hadError = true;
+        } else if (killRes.killed) {
+          messages.push(
+            `Sent ${isForce ? 'SIGKILL' : 'SIGTERM'} to PID ${killRes.killed.pid} (${killRes.killed.command})`
+          );
+        }
+      }
+      return { output: messages.join('\n'), isError: hadError };
+    }
+
+    case 'pkill': {
+      const patternTokens = args.filter(a => !a.startsWith('-'));
+      if (patternTokens.length === 0) {
+        return { output: 'pkill: missing process pattern', isError: true };
+      }
+      const pkillRes = killProcessesByPattern(patternTokens.join(' '));
+      if (pkillRes.error) {
+        return { output: pkillRes.error, isError: true };
+      }
+      return {
+        output: pkillRes.killed
+          .map(p => `Terminated PID ${p.pid} (${p.command})`)
+          .join('\n')
+      };
+    }
+
+    case 'df': {
+      const nodeCount = Object.keys(fs).length;
+      const usedMb = Math.max(18, Math.round(14 + nodeCount * 0.35 + installedPackages.length * 4.2));
+      const totalMb = 2048;
+      const availMb = Math.max(128, totalMb - usedMb);
+      const pct = Math.max(1, Math.round((usedMb / totalMb) * 100));
+      return {
+        output: `Filesystem                Size      Used Available Use% Mounted on
+overlayfs                 2.0G     ${usedMb}M     ${availMb}M   ${pct}% /
+tmpfs                   256.0M      4.0M    252.0M   2% /tmp
+devtmpfs                 10.0M         0     10.0M   0% /dev
+proc                         0         0         0   0% /proc`
+      };
+    }
+
+    case 'mount': {
+      return {
+        output: `overlayfs on / type fakefs (rw,relatime)
+proc on /proc type proc (rw,nosuid,nodev,noexec)
+tmpfs on /tmp type tmpfs (rw,nosuid,nodev)
+devpts on /dev/pts type devpts (rw,mode=620)`
+      };
     }
 
     case 'ping': {
@@ -799,13 +1347,45 @@ content-type: text/html; charset=UTF-8`
         };
       }
 
+      if (rawCmd.includes('mempool.space')) {
+        if (rawCmd.includes('fees/recommended')) {
+          return {
+            output: `{\n  "fastestFee": 18,\n  "halfHourFee": 14,\n  "hourFee": 11,\n  "economyFee": 6,\n  "minimumFee": 2\n}`
+          };
+        }
+        return {
+          output: `{\n  "count": 42819,\n  "vsize": 68421054,\n  "total_fee": 914203812,\n  "fee_histogram": [[24.5, 4120300], [14.2, 8491020], [6.1, 18290410]]\n}`
+        };
+      }
+
+      if (rawCmd.includes('solana.com') || rawCmd.includes('getSlot') || rawCmd.includes('getEpochInfo') || rawCmd.includes('getBalance')) {
+        if (rawCmd.includes('getEpochInfo')) {
+          return {
+            output: `{\n  "jsonrpc": "2.0",\n  "result": {\n    "absoluteSlot": 304819244,\n    "blockHeight": 283104912,\n    "epoch": 705,\n    "slotIndex": 259244,\n    "slotsInEpoch": 432000,\n    "transactionCount": 348912041920\n  },\n  "id": 1\n}`
+          };
+        }
+        if (rawCmd.includes('getBalance')) {
+          return {
+            output: `{\n  "jsonrpc": "2.0",\n  "result": {\n    "context": { "apiVersion": "2.0.14", "slot": 304819248 },\n    "value": 4829104200\n  },\n  "id": 1\n}`
+          };
+        }
+        return {
+          output: `{\n  "jsonrpc": "2.0",\n  "result": 304819244,\n  "id": 1\n}`
+        };
+      }
+
       if (rawCmd.includes('blockchain.info')) {
         return {
           output: `{\n  "hash": "000000000000000000021a89c910283019283019283019283019283019283019",\n  "time": 1729891200,\n  "block_index": 840120,\n  "height": 840120,\n  "txIndexes": [892019, 892020, 892021],\n  "mrkl_root": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"\n}`
         };
       }
 
-      if (rawCmd.includes('cloudflare-eth.com') || rawCmd.includes('eth_blockNumber') || rawCmd.includes('eth_gasPrice')) {
+      if (rawCmd.includes('cloudflare-eth.com') || rawCmd.includes('eth_blockNumber') || rawCmd.includes('eth_gasPrice') || rawCmd.includes('eth_call')) {
+        if (rawCmd.includes('eth_call')) {
+          return {
+            output: `{\n  "jsonrpc": "2.0",\n  "id": 1,\n  "result": "0x00000000000000000000000000000000000000000000000000000c6f3a8f4000"\n}`
+          };
+        }
         if (rawCmd.includes('eth_gasPrice')) {
           return {
             output: `{\n  "jsonrpc": "2.0",\n  "id": 1,\n  "result": "0x4a817c800"\n}`
@@ -854,7 +1434,14 @@ content-type: text/html; charset=UTF-8`
       if (args.length === 0) {
         return { output: 'apk: missing action. Type "help" for usage.' };
       }
-      const action = args[0];
+      const action = args.find(a => !a.startsWith('-'));
+      if (!action) {
+        return { output: 'apk: missing action. Type "help" for usage.' };
+      }
+      const actionIdx = args.indexOf(action);
+      const actionArgs = actionIdx >= 0 ? args.slice(actionIdx + 1) : [];
+      const updateCacheFlag = args.includes('-U') || args.includes('--update-cache');
+
       if (action === 'update') {
         return {
           output: `fetch http://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86/APKINDEX.tar.gz
@@ -863,11 +1450,50 @@ v3.19.1-103-g26d6a80436 [http://dl-cdn.alpinelinux.org/alpine/v3.19/main]
 v3.19.1-98-g2c19e51921 [http://dl-cdn.alpinelinux.org/alpine/v3.19/community]
 OK: 20436 distinct packages available`
         };
+      } else if (action === 'upgrade') {
+        const bumpPkgVersion = (ver: string): string => {
+          const revMatch = ver.match(/^(.*-r)(\d+)$/);
+          if (revMatch) {
+            return `${revMatch[1]}${parseInt(revMatch[2], 10) + 1}`;
+          }
+          return `${ver}-r1`;
+        };
+
+        const upgradeEntries: Array<{ name: string; from: string; to: string }> = [
+          { name: 'musl', from: '1.2.4_git20230717-r4', to: '1.2.4_git20230717-r6' },
+          { name: 'busybox', from: '1.36.1-r4', to: '1.36.1-r15' },
+          { name: 'apk-tools', from: '2.14.0-r2', to: '2.14.0-r5' }
+        ];
+
+        installedPackages.forEach(pkgName => {
+          if (upgradeEntries.some(e => e.name === pkgName)) return;
+          const meta = INITIAL_PACKAGES.find(p => p.name === pkgName);
+          const currentVer = meta?.version || '1.0.0-r0';
+          upgradeEntries.push({
+            name: pkgName,
+            from: currentVer,
+            to: bumpPkgVersion(currentVer)
+          });
+        });
+
+        const fetchPrefix = updateCacheFlag
+          ? `fetch http://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86/APKINDEX.tar.gz\nfetch http://dl-cdn.alpinelinux.org/alpine/v3.19/community/x86/APKINDEX.tar.gz\n`
+          : '';
+        const upgradeLines = upgradeEntries
+          .map(
+            (entry, idx) =>
+              `(${idx + 1}/${upgradeEntries.length}) Upgrading ${entry.name} (${entry.from} -> ${entry.to})`
+          )
+          .join('\n');
+        const totalPackages = installedPackages.length + 14;
+        const totalMib = Math.max(18, Math.round(16 + installedPackages.length * 1.5));
+
+        return {
+          output: `${fetchPrefix}${upgradeLines}\nExecuting busybox-1.36.1-r15.trigger\nOK: ${totalMib} MiB in ${totalPackages} packages`,
+          newFs: fs
+        };
       } else if (action === 'add') {
-        if (args.length < 2) {
-          return { output: 'apk add: missing package name', isError: true };
-        }
-        const rawPkgNames = args.slice(1).filter(p => !p.startsWith('-'));
+        const rawPkgNames = actionArgs.filter(p => !p.startsWith('-'));
         if (rawPkgNames.length === 0) {
           return { output: 'apk add: missing package name', isError: true };
         }
@@ -890,16 +1516,20 @@ OK: 20436 distinct packages available`
         const pkgsToAdd = uniquePkgs.join(', ');
         const progressLines = uniquePkgs.map((pkg, idx) => `(${idx + 1}/${uniquePkgs.length}) Installing ${pkg}...`).join('\n');
         const notesStr = bundleNotes.length > 0 ? `${bundleNotes.join('\n')}\n` : '';
+        const fetchPrefix = updateCacheFlag
+          ? `fetch http://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86/APKINDEX.tar.gz\nfetch http://dl-cdn.alpinelinux.org/alpine/v3.19/community/x86/APKINDEX.tar.gz\n`
+          : '';
 
         return {
-          output: `${notesStr}${progressLines}\nExecuting busybox-1.36.1-r4.trigger\nOK: ${pkgsToAdd} installed successfully.`,
+          output: `${fetchPrefix}${notesStr}${progressLines}\nExecuting busybox-1.36.1-r4.trigger\nOK: ${pkgsToAdd} installed successfully.`,
           newFs: fs
         };
       } else if (action === 'del') {
-        if (args.length < 2) {
+        const rawPkgNames = actionArgs.filter(p => !p.startsWith('-'));
+        if (rawPkgNames.length === 0) {
           return { output: 'apk del: missing package name', isError: true };
         }
-        const pkgName = args[1];
+        const pkgName = rawPkgNames[0];
         return {
           output: `(1/1) Purging ${pkgName}...\nOK: ${pkgName} uninstalled.`
         };
@@ -955,6 +1585,43 @@ listening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes
 5 packets captured
 5 packets received by filter
 0 packets dropped by kernel`
+      };
+    }
+
+    // Networking: Wireshark CLI Protocol Analyzer (tshark / capinfos)
+    case 'tshark':
+    case 'wireshark-cli':
+    case 'capinfos': {
+      if (!installedPackages.includes('wireshark-cli')) {
+        return {
+          output: `sh: ${cmdName}: not found (Try: apk add wireshark-cli or apk add networking)`,
+          isError: true
+        };
+      }
+      if (args.includes('--version') || args.includes('-v')) {
+        return {
+          output: `TShark (Wireshark) 4.2.4 (Git v4.2.4 packaged as 4.2.4-r0)\nRunning on Linux 4.14.0-ish x86 with musl libc.`
+        };
+      }
+      if (cmdName === 'capinfos') {
+        const targetPcap = args.find(a => !a.startsWith('-')) || 'capture.pcap';
+        return {
+          output: `File name:           ${targetPcap}\nFile type:           Wireshark/tcpdump/... - pcap\nFile encapsulation:  Ethernet\nNumber of packets:   5\nFile size:           1984 bytes\nData byte rate:      68.4 kBps`
+        };
+      }
+      if (args.includes('-D')) {
+        return {
+          output: `1. eth0\n2. lo (Loopback)`
+        };
+      }
+      return {
+        output: `Capturing on 'eth0'
+    1 0.000000 192.168.1.105 -> 93.184.216.34 TCP 74 54120 -> 443 [SYN] Seq=0 Win=64240
+    2 0.012114 93.184.216.34 -> 192.168.1.105 TCP 74 443 -> 54120 [SYN, ACK] Seq=0 Ack=1 Win=65535
+    3 0.012192 192.168.1.105 -> 93.184.216.34 TCP 66 54120 -> 443 [ACK] Seq=1 Ack=1 Win=64240
+    4 0.015380 192.168.1.105 -> 93.184.216.34 TLSv1.3 583 Client Hello (SNI=example.com)
+    5 0.028091 93.184.216.34 -> 192.168.1.105 TLSv1.3 1486 Server Hello, Change Cipher Spec
+5 packets captured`
       };
     }
 
@@ -1214,7 +1881,49 @@ X8aJ1N2d6F8s4h4K8b9V3n5w6m8q7L9a2j4n6p8r1v2t3y4u5i6o7p8a9s0d1f2g
         }
       }
 
+      if (sub === 'ecparam') {
+        const outIdx = args.indexOf('-out');
+        const outFile = outIdx !== -1 ? args[outIdx + 1] : null;
+        const ecPem = `-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEIFz91kL2a8N3vQ7m9R1p4S6t8W0y2Z4c6V8b0N2m4P6q8oAcGBSuBBAAK\noUQDQgAE7xK2mN9pQ4rS6tU8vW0xY2zA4bC6dE8fG0hI2jK4lM6nO8pQ0rS2tU4v\nW6xY8zA0bC2dE4fG6hI8jK0lM2nO4pQ6rQ==\n-----END EC PRIVATE KEY-----\n`;
+        let updatedFs = fs;
+        if (outFile) {
+          const res = createFileNode(fs, cwd, outFile, ecPem);
+          if (!res.error) updatedFs = res.fs;
+        }
+        return {
+          output: `Generated secp256k1 EC private key${outFile ? ` -> '${outFile}'` : ''}`,
+          newFs: updatedFs
+        };
+      }
+
+      if (sub === 'ec') {
+        const outIdx = args.indexOf('-out');
+        const outFile = outIdx !== -1 ? args[outIdx + 1] : null;
+        const ecPub = `-----BEGIN PUBLIC KEY-----\nMFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAE7xK2mN9pQ4rS6tU8vW0xY2zA4bC6dE8f\nG0hI2jK4lM6nO8pQ0rS2tU4vW6xY8zA0bC2dE4fG6hI8jK0lM2nO4pQ6rQ==\n-----END PUBLIC KEY-----\n`;
+        let updatedFs = fs;
+        if (outFile) {
+          const res = createFileNode(fs, cwd, outFile, ecPub);
+          if (!res.error) updatedFs = res.fs;
+        }
+        return {
+          output: `read EC key\nwriting EC key`,
+          newFs: updatedFs
+        };
+      }
+
       if (sub === 'dgst') {
+        if (args.includes('-sign')) {
+          const outIdx = args.indexOf('-out');
+          const outFile = outIdx !== -1 ? args[outIdx + 1] : 'tx.sig';
+          const res = createFileNode(fs, cwd, outFile, '3045022100d481a9f27b10c84e2b91048f61e20a73c9...\n');
+          return {
+            output: `ECDSA-SHA256 signature written to '${outFile}'`,
+            newFs: res.error ? fs : res.fs
+          };
+        }
+        if (args.includes('-verify')) {
+          return { output: 'Verified OK' };
+        }
         const targets = args.slice(1).filter(a => !a.startsWith('-'));
         const lines = targets.map(t => {
           const hashSample = t.includes('.enc')
@@ -1327,6 +2036,429 @@ Expansion: NONE
 No ALPN negotiated
 Verify return code: 0 (ok)
 ---`
+      };
+    }
+
+    // Cryptography: GNU Privacy Guard (OpenPGP)
+    case 'gpg':
+    case 'gnupg': {
+      if (!installedPackages.includes('gnupg')) {
+        return { output: 'sh: gpg: not found (Try: apk add gnupg or apk add cryptography)', isError: true };
+      }
+      if (args.includes('--version')) {
+        return {
+          output: `gpg (GnuPG) 2.4.4\nlibgcrypt 1.10.3\nHome: /home/root/.gnupg\nSupported algorithms:\nPubkey: RSA, ELG, DSA, ECDH, ECDSA, EDDSA\nCipher: IDEA, 3DES, CAST5, BLOWFISH, AES, AES192, AES256, TWOFISH, CAMELLIA256\nHash: SHA1, RIPEMD160, SHA256, SHA384, SHA512, SHA224`
+        };
+      }
+      if (args.includes('--list-keys') || args.includes('-k')) {
+        return {
+          output: `/home/root/.gnupg/pubring.kbx
+------------------------------
+pub   ed25519 2026-01-15 [SC] [expires: 2028-01-15]
+      8F4E29C1A7B304D928E11C0A55F902D14C3A9B12
+uid           [ultimate] iSH Security Lab <ops@alpine.local>
+sub   cv25519 2026-01-15 [E] [expires: 2028-01-15]`
+        };
+      }
+      if (args.includes('--gen-key') || args.includes('--quick-generate-key')) {
+        return {
+          output: `gpg: key 8F4E29C1A7B304D9 marked as ultimately trusted\ngpg: revocation certificate stored as '/home/root/.gnupg/openpgp-revocs.d/8F4E29C1.rev'\npublic and secret key created and signed.`
+        };
+      }
+      if (args.includes('--encrypt') || args.includes('-e')) {
+        const target = args.find(a => !a.startsWith('-')) || 'message.txt';
+        const res = createFileNode(fs, cwd, `${target}.gpg`, '-----BEGIN PGP MESSAGE-----\nhQIMA4x9K2p1L8vDAQ//d7A9c1...\n-----END PGP MESSAGE-----\n');
+        return {
+          output: `gpg: encrypted '${target}' -> '${target}.gpg' (AES256 / cv25519)`,
+          newFs: res.error ? fs : res.fs
+        };
+      }
+      if (args.includes('--decrypt') || args.includes('-d')) {
+        return {
+          output: `gpg: encrypted with cv25519 key, ID A7B304D928E11C0A\ngpg: Good signature from "iSH Security Lab <ops@alpine.local>" [ultimate]\nDecrypted payload verified.`
+        };
+      }
+      return {
+        output: `gpg (GnuPG) 2.4.4 — Alpine OpenPGP toolkit\nUsage: gpg [--version | --list-keys | --gen-key | -e <file> | -d <file.gpg>]`
+      };
+    }
+
+    // Cryptography: Hashcat Password & Hash Auditing
+    case 'hashcat': {
+      if (!installedPackages.includes('hashcat')) {
+        return { output: 'sh: hashcat: not found (Try: apk add hashcat or apk add cryptography)', isError: true };
+      }
+      if (args.includes('--version')) {
+        return { output: 'v6.2.6' };
+      }
+      if (args.includes('-b') || args.includes('--benchmark')) {
+        return {
+          output: `hashcat (v6.2.6) starting in benchmark mode\n\nOpenCL API (PoCL CPU x86 Emulated)\n* Device #1: iSH 32-bit x86 JIT CPU, 512 MB\n\nHashmode: 0 - MD5           Speed.#1:    412.5 kH/s\nHashmode: 100 - SHA1        Speed.#1:    298.4 kH/s\nHashmode: 1400 - SHA2-256   Speed.#1:    141.2 kH/s\nNote: CPU-heavy cracking in iSH is ~50x slower than native hardware.`
+        };
+      }
+      return {
+        output: `hashcat (v6.2.6) starting\n\nHashes: 3 digests; 3 unique digests, 1 unique salts\nHash.Mode: 0 (MD5)\nAttack.Mode: 0 (Straight)\n\n5f4dcc3b5aa765d61d8327deb882cf99:password\n21232f297a57a5a743894a0e4a801fc3:admin\ne10adc3949ba59abbe56e057f20f883e:123456\n\nSession..........: hashcat\nStatus...........: Cracked\nRecovered........: 3/3 (100.00%) Digests`
+      };
+    }
+
+    // Cryptocurrency: Bitcoin Core RPC CLI
+    case 'bitcoin-cli': {
+      if (!installedPackages.includes('bitcoin-cli')) {
+        return { output: 'sh: bitcoin-cli: not found (Try: apk add bitcoin-cli or apk add cryptocurrency)', isError: true };
+      }
+      const subcmd = args.find(a => !a.startsWith('-')) || '';
+      if (args.includes('--version') || args.includes('-version')) {
+        return { output: 'Bitcoin Core RPC client version v26.0.0' };
+      }
+      if (subcmd === 'getblockchaininfo') {
+        return {
+          output: `{
+  "chain": "main",
+  "blocks": 841902,
+  "headers": 841902,
+  "bestblockhash": "000000000000000000018a9f6e5c3b1d2f9e4c8a71b0d4c238f991a6b73e1240",
+  "difficulty": 86388558925171.09,
+  "time": 1714859421,
+  "verificationprogress": 0.9999982,
+  "pruned": true,
+  "size_on_disk": 5368709120
+}`
+        };
+      }
+      if (subcmd === 'getblockcount') {
+        return { output: '841902' };
+      }
+      if (subcmd === 'getmempoolinfo') {
+        return {
+          output: `{
+  "loaded": true,
+  "size": 41284,
+  "bytes": 24819200,
+  "usage": 94120960,
+  "total_fee": 1.48291045,
+  "mempoolminfee": 0.00001000,
+  "minrelaytxfee": 0.00001000
+}`
+        };
+      }
+      if (subcmd === 'estimatesmartfee') {
+        const blocks = args[args.indexOf('estimatesmartfee') + 1] || '6';
+        return {
+          output: JSON.stringify(
+            {
+              feerate: 0.0001842,
+              blocks: Number(blocks) || 6
+            },
+            null,
+            2
+          )
+        };
+      }
+      if (subcmd === 'validateaddress') {
+        const idx = args.indexOf('validateaddress');
+        const targetAddr = args[idx + 1] || '';
+        if (!targetAddr) {
+          return { output: 'error code: -1\nerror message:\nvalidateaddress "address"', isError: true };
+        }
+        const res = validateWalletAddress(targetAddr);
+        const isBitcoin = res.valid && res.network === 'bitcoin';
+        const isWitness = targetAddr.toLowerCase().startsWith('bc1') || targetAddr.toLowerCase().startsWith('tb1');
+        return {
+          output: JSON.stringify(
+            {
+              isvalid: isBitcoin,
+              address: targetAddr,
+              isscript: targetAddr.startsWith('3') || targetAddr.startsWith('2'),
+              iswitness: isBitcoin && isWitness,
+              format: res.format,
+              detail: res.reason
+            },
+            null,
+            2
+          ),
+          isError: !isBitcoin
+        };
+      }
+      return {
+        output: `Bitcoin Core RPC client v26.0.0\nUsage: bitcoin-cli [options] <command> [params]\nCommands: getblockchaininfo | getblockcount | getmempoolinfo | estimatesmartfee <blocks> | getrawtransaction <txid> | getblock <hash|height> | getutxos <addr> | validateaddress <addr>`
+      };
+    }
+
+    // Cryptocurrency: Electrum Lightweight SPV Wallet CLI
+    case 'electrum': {
+      if (!installedPackages.includes('electrum')) {
+        return { output: 'sh: electrum: not found (Try: apk add electrum or apk add cryptocurrency)', isError: true };
+      }
+      const subcmd = args.find(a => !a.startsWith('-')) || '';
+      if (args.includes('--version') || subcmd === 'version') {
+        return { output: '4.5.4' };
+      }
+      if (subcmd === 'getbalance') {
+        return {
+          output: `{
+  "confirmed": "0.14820000",
+  "unconfirmed": "0.00000000"
+}`
+        };
+      }
+      if (subcmd === 'listaddresses') {
+        return {
+          output: `[
+  "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+  "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+]`
+        };
+      }
+      if (subcmd === 'create') {
+        return {
+          output: `{
+  "seed": "abandon ability able about above absent absorb abstract absurd abuse access accident",
+  "path": "/home/root/.electrum/wallets/default_wallet",
+  "msg": "Wallet saved cleanly (BIP-39 / SegWit p2wpkh)."
+}`
+        };
+      }
+      if (subcmd === 'validateaddress') {
+        const idx = args.indexOf('validateaddress');
+        const targetAddr = args[idx + 1] || '';
+        const res = validateWalletAddress(targetAddr);
+        return {
+          output: JSON.stringify({ valid: res.valid && res.network === 'bitcoin', address: targetAddr, detail: res.reason }, null, 2),
+          isError: !(res.valid && res.network === 'bitcoin')
+        };
+      }
+      if (subcmd === 'payto') {
+        const idx = args.indexOf('payto');
+        const dest = args[idx + 1] || '';
+        const amt = args[idx + 2] || '!';
+        const res = validateWalletAddress(dest);
+        if (!dest || !res.valid || res.network !== 'bitcoin') {
+          return {
+            output: `electrum payto: Invalid Bitcoin destination address "${dest}".\n${res.reason}\nUsage: electrum payto <btc_address> <amount_or_!>`,
+            isError: true
+          };
+        }
+        return {
+          output: JSON.stringify(
+            {
+              mode: amt === '!' ? 'sweep-max-utxo' : 'fixed-amount',
+              destination: dest,
+              format: res.format,
+              amount_btc: amt === '!' ? 'ALL_SPENDABLE_MINUS_FEE (0.14815200)' : amt,
+              fee_rate_sat_vb: 18,
+              broadcast_hint: 'Pipe signed raw hex into "electrum broadcast <hex>" on a live local daemon.'
+            },
+            null,
+            2
+          )
+        };
+      }
+      return {
+        output: `Electrum 4.5.4 SPV Wallet CLI\nUsage: electrum <command>\nCommands: version | create | getbalance | listaddresses | fee | utxo <btc_addr> | history <btc_addr> | validateaddress <addr> | payto <addr> <!|amount>`
+      };
+    }
+
+    // Cryptocurrency Research Workbench CLI (deterministic / redirection fallback)
+    case 'crypto': {
+      const sub = (args[0] || 'help').toLowerCase();
+      const rest = args.slice(1);
+      if (sub === 'help' || sub === '--help' || sub === '-h') {
+        return {
+          output: `Crypto Research Workbench CLI:
+  crypto market [BTC ETH SOL ...] Live spot USD prices, 24h change & market cap
+  crypto gas                      Live gas Gwei & transfer cost across 7 EVM chains + BTC sat/vB
+  crypto address <addr> [chain]   Deep BTC / EVM / SOL address, UTXO, nonce & contract profiler
+  crypto tx <hash> [chain]        Inspect live Bitcoin TXID or EVM transaction receipt
+  crypto block <ref> [chain]      Inspect live EVM or Bitcoin ('btc') block header & utilization
+  crypto portfolio [0x_addr]      Multi-chain EVM balance + ERC-20 token holdings matrix
+  crypto tokens [0x_addr] [erc20] Scan preset or custom ERC-20 contract balances
+  crypto decode <0x_calldata>     Decode EVM 4-byte function selector & 32-byte ABI arguments
+  crypto sig "<fn(types)>"        Compute Keccak-256 4-byte Solidity selector & full event topic0
+  crypto keccak <text_or_0xhex>   Compute Ethereum Keccak-256 cryptographic digest
+  crypto checksum <0x_address>    Validate or convert address to EIP-55 mixed-case checksum
+  crypto units <val> <unit>       Convert wei/gwei/eth, sat/mbtc/btc, or lamports/sol
+  crypto bip39 "<seed words>"     Analyze mnemonic entropy bits, SHA-256 fingerprint & HD paths`
+        };
+      }
+      if (sub === 'sig' || sub === 'selector') {
+        const signature = rest.join(' ').trim();
+        if (!signature) {
+          return { output: 'Usage: crypto sig "transfer(address,uint256)"', isError: true };
+        }
+        const r = computeSoliditySelector(signature);
+        return {
+          output: [
+            `Signature   : ${r.signature}`,
+            `4-Byte Sel  : ${r.selector}`,
+            `Keccak-256  : ${r.keccak}`
+          ].join('\n')
+        };
+      }
+      if (sub === 'keccak' || sub === 'keccak256') {
+        return { output: keccak256Hex(rest.join(' ')) };
+      }
+      if (sub === 'checksum' || sub === 'eip55') {
+        const addr = rest[0] || env.WALLET || '';
+        const cs = toEip55ChecksumAddress(addr);
+        if (!cs.isValidHex) {
+          return { output: 'Usage: crypto checksum <0x_40_hex_address>', isError: true };
+        }
+        return {
+          output: [
+            `EIP-55 Checksum : ${cs.checksum}`,
+            `Input Status    : ${
+              !cs.wasChecksummed
+                ? 'Unchecksummed lowercase/uppercase input -> converted'
+                : cs.checksumMatches
+                ? 'VALID mixed-case EIP-55 checksum'
+                : 'WARNING: input mixed-case checksum MISMATCH'
+            }`
+          ].join('\n')
+        };
+      }
+      if (sub === 'decode' || sub === 'abi') {
+        const rawHex = rest[0] || '';
+        if (!rawHex) {
+          return { output: 'Usage: crypto decode <0x_calldata>', isError: true };
+        }
+        try {
+          const dec = decodeEvmCalldata(rawHex);
+          const lines = [
+            'ABI Calldata Decode:',
+            `  Selector  : ${dec.selector}`,
+            `  Signature : ${dec.signature || 'Unknown selector (raw 32-byte words below)'}`
+          ];
+          dec.words.forEach((w) => {
+            lines.push(
+              `  arg[${w.index}]    : ${w.asAddress ? `address ${w.asAddress}` : `uint256 ${w.asUint256}`} (${w.hex})`
+            );
+          });
+          return { output: lines.join('\n') };
+        } catch (err) {
+          return { output: `crypto decode: ${err instanceof Error ? err.message : 'Decode failed.'}`, isError: true };
+        }
+      }
+      if (sub === 'units' || sub === 'unit' || sub === 'convert') {
+        const amount = rest[0] || '';
+        const unit = rest[1] || '';
+        if (!amount || !unit) {
+          return { output: 'Usage: crypto units <amount> <wei|gwei|eth|sat|mbtc|btc|lamports|sol>', isError: true };
+        }
+        try {
+          const rows = convertCryptoUnits(amount, unit);
+          return { output: rows.map((r) => `  ${r.unit.padEnd(18)}: ${r.value}`).join('\n') };
+        } catch (err) {
+          return { output: `crypto units: ${err instanceof Error ? err.message : 'Conversion error.'}`, isError: true };
+        }
+      }
+      return {
+        output: `crypto ${sub}: requires live network query (run without '>' redirection in interactive terminal).`
+      };
+    }
+
+    // Foundry-Compatible EVM CLI (deterministic / redirection fallback)
+    case 'cast': {
+      const sub = (args[0] || 'help').toLowerCase();
+      const rest = args.slice(1);
+      if (sub === 'help' || sub === '--help' || sub === '-h') {
+        return {
+          output: `cast (Foundry-Compatible Web3 EVM CLI):
+  cast block-number [chain]       Print latest canonical block height
+  cast gas-price [chain]          Print live gas price in Wei & Gwei
+  cast chain-id                   Print active MetaMask / EVM chain ID
+  cast balance [0x_addr] [chain]  Query ETH/native balance
+  cast nonce [0x_addr] [chain]    Query confirmed & pending nonce
+  cast code <0x_addr> [chain]     Check bytecode size (EOA vs Contract)
+  cast call <to> <sig|0xdata> [arg]  Call read-only smart contract view function
+  cast tx <0x_hash> [chain]       Inspect transaction & receipt
+  cast block [ref] [chain]        Inspect block header & baseFeePerGas
+  cast keccak <text|0x_hex>       Compute Keccak-256 hash
+  cast sig "<fn(types)>"          Compute 4-byte Solidity function selector
+  cast 4byte <0x_selector>        Look up known 4-byte ABI signature
+  cast checksum <0x_address>      Convert address to EIP-55 checksum
+  cast to-wei <amount> [eth|gwei] Convert ETH or Gwei to Wei
+  cast from-wei <wei>             Convert Wei to ETH & Gwei`
+        };
+      }
+      if (sub === 'keccak' || sub === 'keccak256') {
+        return { output: keccak256Hex(rest.join(' ')) };
+      }
+      if (sub === 'sig') {
+        if (!rest.length) return { output: 'Usage: cast sig "transfer(address,uint256)"', isError: true };
+        const r = computeSoliditySelector(rest.join(' '));
+        return { output: `${r.selector}  (${r.keccak})` };
+      }
+      if (sub === '4byte' || sub === '4byte-decode') {
+        const raw = (rest[0] || '').trim().toLowerCase();
+        if (!raw) return { output: 'Usage: cast 4byte <0x_4byte_or_calldata>', isError: true };
+        if (raw.length > 10) {
+          try {
+            const dec = decodeEvmCalldata(raw);
+            return {
+              output: [
+                `Selector  : ${dec.selector}`,
+                `Signature : ${dec.signature || 'Unknown selector'}`,
+                ...dec.words.map((w) => `arg[${w.index}]    : ${w.asAddress || w.asUint256}`)
+              ].join('\n')
+            };
+          } catch (err) {
+            return { output: `cast 4byte: ${err instanceof Error ? err.message : 'Decode failed.'}`, isError: true };
+          }
+        }
+        const sel = raw.startsWith('0x') ? raw.slice(0, 10) : `0x${raw.slice(0, 8)}`;
+        const match = KNOWN_4BYTE_SELECTORS[sel];
+        return { output: match ? `${sel} -> ${match}` : `${sel} -> Unknown 4-byte selector` };
+      }
+      if (sub === 'checksum' || sub === 'to-check-sum-address') {
+        const cs = toEip55ChecksumAddress(rest[0] || env.WALLET || '');
+        if (!cs.isValidHex) return { output: 'Usage: cast checksum <0x_40_hex_address>', isError: true };
+        return { output: cs.checksum };
+      }
+      if (sub === 'to-wei' || sub === 'tw') {
+        const amt = rest[0] || '1';
+        const unit = rest[1] || 'eth';
+        const big = parseDecimalUnitsToBigInt(amt, unit.toLowerCase() === 'gwei' ? 9 : 18);
+        if (big === null) return { output: 'Usage: cast to-wei <amount> [eth|gwei]', isError: true };
+        return { output: big.toString() };
+      }
+      if (sub === 'from-wei' || sub === 'fw') {
+        const weiStr = (rest[0] || '').trim();
+        if (!/^\d+$/.test(weiStr) && !/^0x[0-9a-fA-F]+$/.test(weiStr)) {
+          return { output: 'Usage: cast from-wei <wei_dec_or_hex>', isError: true };
+        }
+        const wei = BigInt(weiStr);
+        return { output: `${formatBigIntUnits(wei, 18, 12)} ETH (${formatBigIntUnits(wei, 9, 4)} Gwei)` };
+      }
+      return {
+        output: `cast ${sub}: requires live RPC query (run without '>' redirection in interactive terminal).`
+      };
+    }
+
+    // Cryptocurrency: Monero Privacy Wallet CLI
+    case 'monero-wallet-cli': {
+      if (!installedPackages.includes('monero-wallet-cli')) {
+        return { output: 'sh: monero-wallet-cli: not found (Try: apk add monero-wallet-cli or apk add cryptocurrency)', isError: true };
+      }
+      if (args.includes('--version')) {
+        return { output: "Monero 'Fluorine Fermi' (v0.18.3.1-release)" };
+      }
+      if (args.includes('address')) {
+        return {
+          output: '0  Primary address: 44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A'
+        };
+      }
+      if (args.includes('balance')) {
+        return {
+          output: 'Currently selected account: [0] Primary account\nTag: (No tag assigned)\nBalance: 2.450000000000, unlocked balance: 2.450000000000'
+        };
+      }
+      if (args.includes('status')) {
+        return {
+          output: 'Refreshed 3142890/3142890, synced, daemon RPC: 127.0.0.1:18081 (RingCT + Bulletproofs+)'
+        };
+      }
+      return {
+        output: "Monero 'Fluorine Fermi' (v0.18.3.1-release)\nUsage: monero-wallet-cli [--version | address | balance | status]"
       };
     }
 
@@ -1659,6 +2791,31 @@ s   k 2   0   a   k 2   0   1 9   s 2   1   9 0 2 8 1
       const cIdx = args.indexOf('-c');
       if (cIdx !== -1) {
         const script = args.slice(cIdx + 1).join(' ');
+        if (script.includes('BIP39')) {
+          return {
+            output: `Entropy Checksum (4 bits): 1011\nBIP-39 Mnemonic (12 words): legal winner thank year wave sausage worth useful legal winner thank yellow\nPBKDF2-HMAC-SHA512 (2048 rounds) Seed: 2e8905819b8723fe2c1d161860e5ee1830318dbf49a83bd451cfb8440c28bd6fa457fe1296106559a3c80937a1c1069be3a3a5bd381ee6260e8d9739fce1f607`
+          };
+        }
+        if (script.includes('ERC20_DECODE')) {
+          return {
+            output: `Raw ABI uint256 : 0x00000000000000000000000000000000000000000000000000000c6f3a8f4000\nDecimal (6 dec) : 13,671,862.173696 USDT`
+          };
+        }
+        if (script.includes('MERKLE_VERIFY')) {
+          return {
+            output: `Leaf TXID   : 8b2e74a1c3f9...91a2\nBranch Depth: 3 sibling hashes\nMerkle Root : 4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b\nStatus      : VALID SPV INCLUSION PROOF`
+          };
+        }
+        if (script.includes('TAPROOT_MAST')) {
+          return {
+            output: `BIP-341 Taproot Output Key : bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297\nInternal Schnorr Pubkey   : 9a3f8c21d4b0e6718a42c5f9e01b3d2c7a88e4f19b2c3d4e5f6a7b8c9d0e1f2a\nMAST Script Merkle Root   : 7f1c2e9d04a8b6315e9c4012d8a7f63e21b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5\nKey-Path / Script-Path    : Tweaked Q = P + H_taptweak(P || m)*G (Verified)`
+          };
+        }
+        if (script.includes('WEB3_KEYSTORE_V3')) {
+          return {
+            output: `Keystore v3 : {"version":3,"crypto":{"cipher":"aes-128-ctr","kdf":"scrypt","kdfparams":{"n":262144,"r":8,"p":1},"mac":"c49f8a1e20..."}}\nStatus      : KDF & MAC integrity verified`
+          };
+        }
         if (script.includes('btc_private_key') || script.includes('hashlib.sha256') || script.includes('Derived Public Key')) {
           return {
             output: `Derived Public Key Hash: 7b21901a8ef902b41982c408129038af81293810239102938102938102938102\nBase58Check Address: 1BoatSLRHtKNngkdXEeobR76b53LETtpyT (Valid mainnet P2PKH)`
@@ -1705,6 +2862,225 @@ Merkle Root: 4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b`
         launchRepl: 'nano',
         nanoTarget: target
       };
+    }
+
+    case 'import':
+    case 'upload': {
+      const modeArg = (args[0] || 'files').toLowerCase();
+      if (modeArg === '--help' || modeArg === '-h') {
+        return {
+          output: `Usage: ${cmdName} [files|paste|url]\nOpens the Quick File Import Hub targeting ${cwd}.\nYou can also drag and drop files or folders anywhere onto the app window.`
+        };
+      }
+      const resolvedTab: 'files' | 'paste' | 'url' =
+        modeArg === 'paste' || modeArg === 'clipboard' || modeArg === 'text'
+          ? 'paste'
+          : modeArg === 'url' || modeArg === 'http'
+          ? 'url'
+          : 'files';
+      return {
+        output: `Opening Quick File Import Hub (${resolvedTab}) targeting ${cwd}...`,
+        openImportModal: resolvedTab
+      };
+    }
+
+    case 'alias': {
+      const configuredFiles = getConfiguredSnippetFiles();
+      const targetFile = configuredFiles[0] || DEFAULT_SNIPPETS_PATH;
+      const bodyRaw = (rawLine || '').replace(/^alias\s*/, '').trim();
+
+      if (!bodyRaw || args[0] === '-p') {
+        const collected = collectUserSnippets(fs, configuredFiles);
+        if (collected.snippets.length === 0) {
+          return { output: `No user snippets or aliases defined (create in ${DEFAULT_SNIPPETS_PATH}).` };
+        }
+        const out = collected.snippets
+          .map(s =>
+            s.kind === 'macro'
+              ? `${s.name}() { ${s.command}; }  # (${s.sourcePath}:${s.lineNumber})`
+              : `alias ${s.name}='${s.command.replace(/'/g, "'\\''")}'  # (${s.sourcePath}:${s.lineNumber})`
+          )
+          .join('\n');
+        return { output: out };
+      }
+
+      const eqIdx = bodyRaw.indexOf('=');
+      if (eqIdx === -1) {
+        const collected = collectUserSnippets(fs, configuredFiles);
+        const found = collected.byName.get(args[0]);
+        if (!found) {
+          return { output: `alias: ${args[0]}: not found`, isError: true };
+        }
+        return {
+          output:
+            found.kind === 'macro'
+              ? `${found.name}() { ${found.command}; }`
+              : `alias ${found.name}='${found.command}'`
+        };
+      }
+
+      const name = bodyRaw.slice(0, eqIdx).trim();
+      let expansionVal = bodyRaw.slice(eqIdx + 1).trim();
+      if (
+        (expansionVal.startsWith("'") && expansionVal.endsWith("'") && expansionVal.length >= 2) ||
+        (expansionVal.startsWith('"') && expansionVal.endsWith('"') && expansionVal.length >= 2)
+      ) {
+        expansionVal = expansionVal.slice(1, -1);
+      }
+
+      const kind = /\$(?:\d+|@|\*|\{\d+:-)/.test(expansionVal) ? 'macro' : 'alias';
+      const saveRes = upsertSnippetInFile(fs, targetFile, name, expansionVal, kind);
+      if (saveRes.error) {
+        return { output: saveRes.error, isError: true };
+      }
+      return {
+        output: `Saved ${kind} '${name}' -> '${expansionVal}' in ${targetFile}`,
+        newFs: saveRes.fs
+      };
+    }
+
+    case 'unalias': {
+      const targetName = args[0];
+      if (!targetName) {
+        return { output: 'unalias: missing shortcut name', isError: true };
+      }
+      const configuredFiles = getConfiguredSnippetFiles();
+      const candidateFiles = Array.from(
+        new Set([...configuredFiles, DEFAULT_SNIPPETS_PATH, '/root/.bashrc'])
+      );
+      let workingFs = fs;
+      let removedFrom: string | null = null;
+      for (const path of candidateFiles) {
+        const res = removeSnippetFromFile(workingFs, path, targetName);
+        if (res.removed) {
+          workingFs = res.fs;
+          removedFrom = path;
+          break;
+        }
+      }
+      if (!removedFrom) {
+        return { output: `unalias: ${targetName}: not found`, isError: true };
+      }
+      return {
+        output: `Removed shortcut '${targetName}' from ${removedFrom}`,
+        newFs: workingFs
+      };
+    }
+
+    case 'snippets': {
+      const configuredFiles = getConfiguredSnippetFiles();
+      const primaryPath = configuredFiles[0] || DEFAULT_SNIPPETS_PATH;
+      const sub = (args[0] || 'list').toLowerCase();
+
+      if (sub === 'edit' || sub === 'open') {
+        return {
+          output: `Opening ${primaryPath} in File Editor...`,
+          openFilePath: primaryPath
+        };
+      }
+
+      const collected = collectUserSnippets(fs, configuredFiles);
+      if (sub === 'path' || sub === 'files') {
+        return {
+          output: `Active User Snippet files:\n${collected.activeFiles.map(p => `  • ${p}`).join('\n') || '  (none found)'}`
+        };
+      }
+
+      const lines = collected.snippets.map(s => {
+        const tag = s.kind === 'macro' ? `[macro ${s.argHints.join(' ') || ''}]`.trim() : '[alias]';
+        return `  ${s.name.padEnd(12)} ${tag.padEnd(16)} -> ${s.command} (${s.sourcePath})`;
+      });
+      const warnLines =
+        collected.issues.length > 0
+          ? `\nWarnings:\n${collected.issues.map(iss => `  ! ${iss.sourcePath}:${iss.lineNumber} ${iss.reason}`).join('\n')}`
+          : '';
+      return {
+        output: `Active User Snippets (${collected.snippets.length} loaded from ${collected.activeFiles.join(', ')}):\n${lines.join('\n') || '  (none)'}${warnLines}\n\nTip: Run 'snippets edit' or use File Explorer -> User Snippets to customize.`
+      };
+    }
+
+    case 'export': {
+      if (args.length === 0) {
+        return {
+          output: Object.entries(env)
+            .map(([k, v]) => `export ${k}=${JSON.stringify(v)}`)
+            .join('\n')
+        };
+      }
+      const nextEnv = { ...env };
+      args.forEach(token => {
+        const eqIdx = token.indexOf('=');
+        if (eqIdx > 0) {
+          const key = token.slice(0, eqIdx).trim();
+          let val = token.slice(eqIdx + 1);
+          if (
+            (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+            (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+          ) {
+            val = val.slice(1, -1);
+          }
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+            nextEnv[key] = val;
+          }
+        }
+      });
+      return { output: '', newEnv: nextEnv };
+    }
+
+    case 'env':
+    case 'printenv': {
+      if (args.length > 0 && cmdName === 'printenv') {
+        const key = args[0];
+        if (env[key] === undefined) {
+          return { output: '', isError: true };
+        }
+        return { output: env[key] };
+      }
+      return {
+        output: Object.entries(env)
+          .map(([k, v]) => `${k}=${v}`)
+          .join('\n')
+      };
+    }
+
+    case 'unset': {
+      if (args.length === 0) {
+        return { output: 'unset: missing variable name', isError: true };
+      }
+      const nextEnv = { ...env };
+      args.forEach(k => {
+        delete nextEnv[k];
+      });
+      return { output: '', newEnv: nextEnv };
+    }
+
+    case 'source':
+    case '.': {
+      const target = args[0];
+      if (!target) {
+        return { output: `${cmdName}: filename argument required`, isError: true };
+      }
+      const expanded =
+        target === '~' ? '/home/root' : target.startsWith('~/') ? `/home/root/${target.slice(2)}` : target;
+      const targetPath = resolveAbsolutePath(cwd, expanded);
+      const node = getNode(fs, targetPath);
+      if (!node) {
+        return { output: `${cmdName}: ${target}: No such file or directory`, isError: true };
+      }
+      if (node.type === 'dir') {
+        return { output: `${cmdName}: ${target}: Is a directory`, isError: true };
+      }
+      return {
+        output: '',
+        sourcePath: targetPath
+      };
+    }
+
+    case 'setopt': {
+      if (args.length === 0) {
+        return { output: 'autocd\npromptsubst' };
+      }
+      return { output: `Enabled zsh option(s): ${args.join(' ')}` };
     }
 
     default:

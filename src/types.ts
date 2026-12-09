@@ -71,6 +71,8 @@ export interface HistoryItem {
   cwd: string;
   timestamp: string;
   isError?: boolean;
+  expandedCommand?: string;
+  appliedSnippets?: string[];
 }
 
 export interface ApkBundle {

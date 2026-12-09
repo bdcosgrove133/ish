@@ -1,5 +1,50 @@
 import { VFileSystem, VNode } from '../types';
 
+export const DEFAULT_SNIPPETS_CONTENT = `# iSH User Snippets & Command Macros (~/.ish_snippets)
+# Define custom bash aliases or command macros below.
+# Changes take effect immediately across the Terminal & Autocomplete.
+#
+# Supported formats:
+#   alias <name>='<command>'
+#   alias <name>="<command>"
+#   <name>() { <command using $1, $2, $@>; }
+#   @macro <name> = <command using $1, $2, $@>
+
+# Quick System & Package Shortcuts
+alias ll="ls -la"
+alias sys="uname -a && uptime && free"
+alias dfh="df && mount"
+alias apkup="apk update && apk upgrade"
+alias ips="cat /etc/hosts && cat /etc/resolv.conf"
+
+# Parameterized Command Macros ($1, $2, \${1:-default}, $@)
+mkcd() { mkdir -p $1 && cd $1; }
+probe() { nmap -sV $1; }
+randhex() { openssl rand -hex \${1:-32}; }
+peek() { ls -la $1 && tree $1; }
+`;
+
+export const DEFAULT_ZSHRC_CONTENT = `# iSH Zsh Initialization (~/.zshrc)
+# Parsed and executed automatically upon terminal session start.
+# Edit this file and run \`source ~/.zshrc\` to apply changes live.
+
+export USER="root"
+export HOST="ish-alpine"
+export HOME="/home/root"
+export SHELL="/bin/zsh"
+export EDITOR="nano"
+export PATH="/usr/local/bin:/usr/bin:/bin"
+export PROMPT="%n@%m:%~# "
+
+# Custom zsh options & aliases
+setopt autocd
+alias cls="clear"
+alias la="ls -la"
+
+# Startup greeting
+echo "[.zshrc] Initialized $USER@$HOST ($SHELL)"
+`;
+
 const INITIAL_FS: VFileSystem = {
   '/': {
     name: '/',
@@ -104,7 +149,7 @@ const INITIAL_FS: VFileSystem = {
   '/home/root': {
     name: 'root',
     type: 'dir',
-    children: ['welcome.txt', 'notes.md'],
+    children: ['welcome.txt', 'notes.md', '.ish_snippets', '.zshrc'],
     parentPath: '/home',
     path: '/home/root',
     size: 0,
@@ -128,6 +173,26 @@ const INITIAL_FS: VFileSystem = {
     parentPath: '/home/root',
     path: '/home/root/notes.md',
     size: 154,
+    createdAt: new Date().toISOString(),
+    modifiedAt: new Date().toISOString()
+  },
+  '/home/root/.ish_snippets': {
+    name: '.ish_snippets',
+    type: 'file',
+    content: DEFAULT_SNIPPETS_CONTENT,
+    parentPath: '/home/root',
+    path: '/home/root/.ish_snippets',
+    size: DEFAULT_SNIPPETS_CONTENT.length,
+    createdAt: new Date().toISOString(),
+    modifiedAt: new Date().toISOString()
+  },
+  '/home/root/.zshrc': {
+    name: '.zshrc',
+    type: 'file',
+    content: DEFAULT_ZSHRC_CONTENT,
+    parentPath: '/home/root',
+    path: '/home/root/.zshrc',
+    size: DEFAULT_ZSHRC_CONTENT.length,
     createdAt: new Date().toISOString(),
     modifiedAt: new Date().toISOString()
   },
@@ -224,7 +289,7 @@ const INITIAL_FS: VFileSystem = {
   '/var/log': {
     name: 'log',
     type: 'dir',
-    children: ['messages'],
+    children: ['messages', 'ish-session.log'],
     parentPath: '/var',
     path: '/var/log',
     size: 0,
@@ -238,6 +303,16 @@ const INITIAL_FS: VFileSystem = {
     parentPath: '/var/log',
     path: '/var/log/messages',
     size: 153,
+    createdAt: new Date().toISOString(),
+    modifiedAt: new Date().toISOString()
+  },
+  '/var/log/ish-session.log': {
+    name: 'ish-session.log',
+    type: 'file',
+    content: 'iSH Web Terminal — Session Command & Result Log\nWaiting for commands...\n',
+    parentPath: '/var/log',
+    path: '/var/log/ish-session.log',
+    size: 72,
     createdAt: new Date().toISOString(),
     modifiedAt: new Date().toISOString()
   },
@@ -277,11 +352,24 @@ export function getPersistedFS(): VFileSystem {
   return { ...INITIAL_FS };
 }
 
-export function savePersistedFS(fs: VFileSystem) {
+export function savePersistedFS(fs: VFileSystem): { ok: boolean; error?: string } {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(fs));
+    return { ok: true };
   } catch (e) {
     console.error('Failed to save VFS to local storage', e);
+    return {
+      ok: false,
+      error: 'Browser storage quota exceeded (~5 MB limit). Remove unused files or clear logs.'
+    };
+  }
+}
+
+export function estimateVfsStorageBytes(fs: VFileSystem): number {
+  try {
+    return JSON.stringify(fs).length;
+  } catch {
+    return Object.values(fs).reduce((acc, node) => acc + (node.size || 0), 0);
   }
 }
 
@@ -346,6 +434,158 @@ export function writeNode(fs: VFileSystem, path: string, node: VNode): VFileSyst
   }
   savePersistedFS(newFs);
   return newFs;
+}
+
+export function writeNodeInMemory(fs: VFileSystem, path: string, node: VNode): VFileSystem {
+  const newFs = { ...fs, [path]: node };
+  if (node.parentPath && newFs[node.parentPath]) {
+    const parent = newFs[node.parentPath];
+    if (parent.children && !parent.children.includes(node.name)) {
+      newFs[node.parentPath] = {
+        ...parent,
+        children: [...parent.children, node.name],
+        modifiedAt: new Date().toISOString()
+      };
+    }
+  }
+  return newFs;
+}
+
+export function ensureDirRecursive(
+  fs: VFileSystem,
+  targetAbsDir: string,
+  persist = true
+): { fs: VFileSystem; error?: string } {
+  const cleanDir = resolveAbsolutePath('/', targetAbsDir);
+  if (cleanDir === '/') {
+    return fs['/'] ? { fs } : { fs, error: 'Root filesystem missing' };
+  }
+
+  const segments = cleanDir.split('/').filter(Boolean);
+  let currentFs = { ...fs };
+  let currPath = '';
+  const now = new Date().toISOString();
+
+  for (const seg of segments) {
+    const parentPath = currPath || '/';
+    currPath = `${currPath}/${seg}`;
+    const existing = currentFs[currPath];
+
+    if (existing) {
+      if (existing.type !== 'dir') {
+        return { fs, error: `mkdir: cannot create directory '${currPath}': Not a directory` };
+      }
+    } else {
+      const dirNode: VNode = {
+        name: seg,
+        type: 'dir',
+        children: [],
+        parentPath,
+        path: currPath,
+        size: 0,
+        createdAt: now,
+        modifiedAt: now
+      };
+      currentFs = writeNodeInMemory(currentFs, currPath, dirNode);
+    }
+  }
+
+  if (persist) {
+    const saved = savePersistedFS(currentFs);
+    if (!saved.ok) {
+      return { fs, error: saved.error };
+    }
+  }
+
+  return { fs: currentFs };
+}
+
+export type ImportConflictPolicy = 'overwrite' | 'rename' | 'skip';
+
+export function importFileIntoFs(
+  fs: VFileSystem,
+  destDir: string,
+  relativeFilePath: string,
+  content: string,
+  conflictPolicy: ImportConflictPolicy = 'overwrite',
+  persist = true
+): {
+  fs: VFileSystem;
+  path?: string;
+  name?: string;
+  action: 'created' | 'overwritten' | 'renamed' | 'skipped' | 'error';
+  error?: string;
+} {
+  const cleanRel = relativeFilePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (!cleanRel) {
+    return { fs, action: 'error', error: 'Invalid filename' };
+  }
+
+  const cleanDest = resolveAbsolutePath('/', destDir || '/home/root');
+  const fullRequestedPath = resolveAbsolutePath(cleanDest, cleanRel);
+  const parts = fullRequestedPath.split('/').filter(Boolean);
+  if (parts.length === 0) {
+    return { fs, action: 'error', error: 'Cannot import into root node directly' };
+  }
+
+  const originalName = parts[parts.length - 1];
+  const parentPath = parts.length > 1 ? '/' + parts.slice(0, -1).join('/') : '/';
+
+  const dirRes = ensureDirRecursive(fs, parentPath, false);
+  if (dirRes.error) {
+    return { fs, action: 'error', error: dirRes.error };
+  }
+
+  const workingFs = dirRes.fs;
+  let targetPath = fullRequestedPath;
+  let finalName = originalName;
+  let action: 'created' | 'overwritten' | 'renamed' = 'created';
+
+  const existing = workingFs[targetPath];
+  if (existing) {
+    if (existing.type === 'dir') {
+      return { fs, action: 'error', error: `'${targetPath}' is an existing directory` };
+    }
+    if (conflictPolicy === 'skip') {
+      return { fs, path: targetPath, name: finalName, action: 'skipped' };
+    }
+    if (conflictPolicy === 'rename') {
+      const dotIdx = originalName.lastIndexOf('.');
+      const base = dotIdx > 0 ? originalName.slice(0, dotIdx) : originalName;
+      const ext = dotIdx > 0 ? originalName.slice(dotIdx) : '';
+      let counter = 1;
+      while (workingFs[parentPath === '/' ? `/${base}_${counter}${ext}` : `${parentPath}/${base}_${counter}${ext}`]) {
+        counter++;
+      }
+      finalName = `${base}_${counter}${ext}`;
+      targetPath = parentPath === '/' ? `/${finalName}` : `${parentPath}/${finalName}`;
+      action = 'renamed';
+    } else {
+      action = 'overwritten';
+    }
+  }
+
+  const now = new Date().toISOString();
+  const nextNode: VNode = {
+    name: finalName,
+    type: 'file',
+    content,
+    parentPath,
+    path: targetPath,
+    size: content.length,
+    createdAt: existing && action === 'overwritten' ? existing.createdAt : now,
+    modifiedAt: now
+  };
+
+  const nextFs = writeNodeInMemory(workingFs, targetPath, nextNode);
+  if (persist) {
+    const saved = savePersistedFS(nextFs);
+    if (!saved.ok) {
+      return { fs, action: 'error', error: saved.error };
+    }
+  }
+
+  return { fs: nextFs, path: targetPath, name: finalName, action };
 }
 
 export function createDirNode(fs: VFileSystem, cwd: string, dirName: string): { fs: VFileSystem; error?: string } {

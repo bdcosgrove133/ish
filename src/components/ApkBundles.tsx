@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { APK_BUNDLES } from '../utils/bundles';
 import { ApkBundle } from '../types';
+import { copyDataToClipboard } from '../utils/clipboard';
 import { 
   ShieldAlert, 
   Terminal as TermIcon, 
@@ -17,7 +18,11 @@ import {
   Bug,
   Lock,
   Layers,
-  Trash2
+  Trash2,
+  Copy,
+  Coins,
+  Bitcoin,
+  Network
 } from 'lucide-react';
 
 interface ApkBundlesProps {
@@ -33,6 +38,13 @@ export default function ApkBundles({
 }: ApkBundlesProps) {
   const [selectedCategory, setSelectedCategory] = useState<'all' | 'cybersecurity' | 'development' | 'sysadmin' | 'fun'>('cybersecurity');
   const [expandedBundle, setExpandedBundle] = useState<string | null>('cyber-recon');
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const handleCopySampleCmd = async (cmd: string) => {
+    await copyDataToClipboard(cmd, 'Bundle command');
+    setCopiedCmd(cmd);
+    setTimeout(() => setCopiedCmd(prev => (prev === cmd ? null : prev)), 1500);
+  };
 
   const filteredBundles = selectedCategory === 'all' 
     ? APK_BUNDLES 
@@ -54,6 +66,16 @@ export default function ApkBundles({
         return <Code size={18} className="text-emerald-400" />;
       case 'Sparkles':
         return <Sparkles size={18} className="text-green-400" />;
+      case 'Lock':
+        return <Lock size={18} className="text-indigo-400" />;
+      case 'Coins':
+        return <Coins size={18} className="text-amber-400" />;
+      case 'Bitcoin':
+        return <Bitcoin size={18} className="text-orange-400" />;
+      case 'Flame':
+        return <Flame size={18} className="text-rose-400" />;
+      case 'Network':
+        return <Network size={18} className="text-sky-400" />;
       default:
         return <Layers size={18} className="text-indigo-400" />;
     }
@@ -75,6 +97,38 @@ export default function ApkBundles({
           badgeBg: 'bg-cyan-950/80 text-cyan-300 border-cyan-800/40',
           btnBg: 'bg-cyan-600 hover:bg-cyan-500 text-white shadow-cyan-950/40',
           accent: 'text-cyan-400'
+        };
+      }
+      if (badge === 'Cryptography') {
+        return {
+          cardBorder: 'border-indigo-900/40 hover:border-indigo-500/50',
+          badgeBg: 'bg-indigo-950/80 text-indigo-300 border-indigo-800/40',
+          btnBg: 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-950/40',
+          accent: 'text-indigo-400'
+        };
+      }
+      if (badge === 'Crypto Bundle') {
+        return {
+          cardBorder: 'border-amber-900/40 hover:border-amber-500/50',
+          badgeBg: 'bg-amber-950/80 text-amber-300 border-amber-800/40',
+          btnBg: 'bg-amber-600 hover:bg-amber-500 text-white shadow-amber-950/40',
+          accent: 'text-amber-400'
+        };
+      }
+      if (badge === 'Cryptocurrency') {
+        return {
+          cardBorder: 'border-orange-900/40 hover:border-orange-500/50',
+          badgeBg: 'bg-orange-950/80 text-orange-300 border-orange-800/40',
+          btnBg: 'bg-orange-600 hover:bg-orange-500 text-white shadow-orange-950/40',
+          accent: 'text-orange-400'
+        };
+      }
+      if (badge === 'Networking') {
+        return {
+          cardBorder: 'border-sky-900/40 hover:border-sky-500/50',
+          badgeBg: 'bg-sky-950/80 text-sky-300 border-sky-800/40',
+          btnBg: 'bg-sky-600 hover:bg-sky-500 text-white shadow-sky-950/40',
+          accent: 'text-sky-400'
         };
       }
       return {
@@ -149,7 +203,7 @@ export default function ApkBundles({
           <ShieldAlert size={14} />
           <span>Cybersecurity & Hacking</span>
           <span className="text-[10px] bg-rose-950/80 text-rose-200 px-1.5 py-0.2 rounded border border-rose-800/50">
-            4
+            {APK_BUNDLES.filter(b => b.category === 'cybersecurity').length}
           </span>
         </button>
 
@@ -213,7 +267,7 @@ export default function ApkBundles({
               <span className="text-[10px] bg-rose-950 text-rose-400 font-mono px-1.5 py-0.2 rounded border border-rose-800/40">Alpine x86</span>
             </div>
             <p className="text-neutral-400 leading-relaxed text-[11px]">
-              Simulate Kali/BlackArch style toolchains on Alpine Linux. Install bundles with one click or type meta-commands directly in the shell like <span className="font-mono text-rose-300 bg-neutral-950 px-1 py-0.5 rounded border border-neutral-800">apk add cybersecurity</span> or <span className="font-mono text-rose-300 bg-neutral-950 px-1 py-0.5 rounded border border-neutral-800">apk add pentest</span>.
+              Simulate Kali/BlackArch style toolchains on Alpine Linux. Install bundles with one click or type meta-commands directly in the shell like <span className="font-mono text-rose-300 bg-neutral-950 px-1 py-0.5 rounded border border-neutral-800">apk add networking</span>, <span className="font-mono text-rose-300 bg-neutral-950 px-1 py-0.5 rounded border border-neutral-800">apk add redteam</span>, <span className="font-mono text-rose-300 bg-neutral-950 px-1 py-0.5 rounded border border-neutral-800">apk add cryptography</span>, or <span className="font-mono text-rose-300 bg-neutral-950 px-1 py-0.5 rounded border border-neutral-800">apk add cryptocurrency</span>.
             </p>
           </div>
         </div>
@@ -359,17 +413,30 @@ export default function ApkBundles({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {bundle.sampleCommands.map((cmdObj, idx) => (
-                      <button
+                      <div
                         key={idx}
                         onClick={() => onExecuteCommand(cmdObj.cmd)}
-                        className="p-2 rounded-lg bg-neutral-900/60 hover:bg-neutral-800/80 border border-neutral-800 hover:border-neutral-700 text-left flex flex-col justify-between transition-colors group"
+                        className="p-2 rounded-lg bg-neutral-900/60 hover:bg-neutral-800/80 border border-neutral-800 hover:border-neutral-700 text-left flex flex-col justify-between transition-colors group cursor-pointer"
                       >
-                        <span className="text-[10px] text-neutral-400 font-medium truncate">{cmdObj.desc}</span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] text-neutral-400 font-medium truncate">{cmdObj.desc}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCopySampleCmd(cmdObj.cmd);
+                            }}
+                            className="p-1 rounded bg-neutral-950/70 hover:bg-neutral-700 text-neutral-400 hover:text-emerald-300 shrink-0 cursor-pointer"
+                            title="Copy command to clipboard"
+                          >
+                            {copiedCmd === cmdObj.cmd ? <Check size={10} className="text-emerald-400" /> : <Copy size={10} />}
+                          </button>
+                        </div>
                         <div className="flex items-center justify-between w-full mt-1 font-mono text-[11px] text-neutral-200">
                           <span className="text-indigo-400 group-hover:text-indigo-300 truncate">$ {cmdObj.cmd}</span>
                           <Play size={10} className="text-neutral-500 group-hover:text-neutral-200 ml-1 shrink-0" />
                         </div>
-                      </button>
+                      </div>
                     ))}
                   </div>
                 </div>
