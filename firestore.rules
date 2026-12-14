@@ -1,0 +1,301 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function parentUserExistsAfter(userId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId))
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidUserWorkspace(data, userId) {
+      return data.keys().hasAll(['ownerId', 'themeId', 'fontSize', 'cwd', 'installedPackages', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'themeId', 'fontSize', 'cwd', 'installedPackages', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.themeId is string
+        && data.themeId.size() <= 32
+        && data.themeId in ['classic', 'retro-crt', 'matrix', 'dracula', 'solarized-dark', 'monokai']
+        && data.fontSize is int
+        && data.fontSize >= 10
+        && data.fontSize <= 24
+        && data.cwd is string
+        && data.cwd.size() >= 1
+        && data.cwd.size() <= 256
+        && data.cwd.matches('^/.*')
+        && data.installedPackages is list
+        && data.installedPackages.size() <= 100
+        && (data.installedPackages.size() == 0 || data.installedPackages[0] is string)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.email is string
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFavoriteCommand(data, userId, favId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'command', 'category', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'command', 'category', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == favId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.command is string
+        && data.command.size() >= 1
+        && data.command.size() <= 4000
+        && data.category is string
+        && data.category.size() <= 32
+        && data.category in ['custom', 'hacking', 'cryptography', 'cryptocurrency']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSeedVaultRecord(data, userId, seedId) {
+      return data.keys().hasAll(['id', 'ownerId', 'label', 'network', 'wordCount', 'encrypted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'label', 'network', 'wordCount', 'encrypted', 'phrase', 'ciphertext', 'iv', 'salt', 'sourcePath', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == seedId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 120
+        && data.network is string
+        && data.network.size() >= 1
+        && data.network.size() <= 64
+        && data.wordCount is int
+        && data.wordCount >= 1
+        && data.wordCount <= 48
+        && data.encrypted is bool
+        && (!('phrase' in data) || (data.phrase is string && data.phrase.size() <= 600))
+        && (!('ciphertext' in data) || (data.ciphertext is string && data.ciphertext.size() <= 2048))
+        && (!('iv' in data) || (data.iv is string && data.iv.size() <= 128))
+        && (!('salt' in data) || (data.salt is string && data.salt.size() <= 128))
+        && (!('sourcePath' in data) || (data.sourcePath is string && data.sourcePath.size() <= 256))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWatchlistAddress(data, userId, watchId) {
+      return data.keys().hasAll(['id', 'ownerId', 'address', 'network', 'label', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'address', 'network', 'chainId', 'label', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == watchId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.address is string
+        && data.address.size() >= 10
+        && data.address.size() <= 128
+        && data.network is string
+        && data.network.size() >= 2
+        && data.network.size() <= 64
+        && (!('chainId' in data) || (data.chainId is string && data.chainId.size() <= 32))
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceFile(data, userId, fileId) {
+      return data.keys().hasAll(['id', 'ownerId', 'path', 'name', 'content', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'path', 'name', 'content', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.id == fileId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.path is string
+        && data.path.size() >= 1
+        && data.path.size() <= 256
+        && data.path.matches('^/.*')
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 128
+        && data.content is string
+        && data.content.size() <= 32768
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['themeId', 'fontSize', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['cwd', 'installedPackages', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['themeId', 'fontSize', 'cwd', 'installedPackages', 'updatedAt'])
+        );
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      match /private/{docId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(docId) && docId == 'profile';
+        allow list: if false;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(docId)
+          && docId == 'profile'
+          && isValidUserPrivateProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExistsAfter(userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(docId)
+          && docId == 'profile'
+          && isValidUserPrivateProfile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isVerifiedOwner(userId) && isValidId(docId) && parentUserExists(userId);
+      }
+
+      match /favorites/{favId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(favId) && existing().ownerId == request.auth.uid;
+        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(favId)
+          && isValidFavoriteCommand(incoming(), userId, favId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(favId)
+          && isValidFavoriteCommand(incoming(), userId, favId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'command', 'category', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isVerifiedOwner(userId) && isValidId(favId) && parentUserExists(userId);
+      }
+
+      match /seeds/{seedId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(seedId) && existing().ownerId == request.auth.uid;
+        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(seedId)
+          && isValidSeedVaultRecord(incoming(), userId, seedId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(seedId)
+          && isValidSeedVaultRecord(incoming(), userId, seedId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'network', 'wordCount', 'encrypted', 'phrase', 'ciphertext', 'iv', 'salt', 'sourcePath', 'notes', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isVerifiedOwner(userId) && isValidId(seedId) && parentUserExists(userId);
+      }
+
+      match /watchlist/{watchId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(watchId) && existing().ownerId == request.auth.uid;
+        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(watchId)
+          && isValidWatchlistAddress(incoming(), userId, watchId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(watchId)
+          && isValidWatchlistAddress(incoming(), userId, watchId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'network', 'chainId', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isVerifiedOwner(userId) && isValidId(watchId) && parentUserExists(userId);
+      }
+
+      match /workspace_files/{fileId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(fileId) && existing().ownerId == request.auth.uid;
+        allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(fileId)
+          && isValidWorkspaceFile(incoming(), userId, fileId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(fileId)
+          && isValidWorkspaceFile(incoming(), userId, fileId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['path', 'name', 'content', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isVerifiedOwner(userId) && isValidId(fileId) && parentUserExists(userId);
+      }
+    }
+  }
+}

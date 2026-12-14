@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Package, RootFS, TerminalTheme, VFileSystem } from '../types';
+import { savePersistedFS } from '../utils/fs';
 import { INITIAL_PACKAGES, parseAndExecuteCommand } from '../utils/shell';
-import { getCleanInitialFS } from '../utils/fs';
 import { SystemPerformanceMetrics, formatUptimeString } from '../utils/systemMetrics';
 import { ConnectedWalletState } from '../utils/walletConnector';
 import {
@@ -36,11 +36,8 @@ import {
   Play, 
   Cpu as CpuIcon, 
   Layers, 
-  Settings, 
   Eye, 
   RefreshCw, 
-  ShieldAlert,
-  Zap,
   Search,
   X,
   Volume2,
@@ -51,8 +48,12 @@ import {
   Trash2,
   History,
   TrendingUp,
-  Download
+  Download,
+  Info,
+  AlertTriangle
 } from 'lucide-react';
+
+type RootOsId = 'alpine319' | 'alpine314' | 'debian12';
 
 interface DashboardProps {
   cwd: string;
@@ -67,6 +68,10 @@ interface DashboardProps {
   onExecuteCommand: (cmd: string) => void;
   initialSubTab?: 'workflows' | 'bundles' | 'metrics' | 'roots' | 'settings';
   onSubTabChange?: (tab: 'workflows' | 'bundles' | 'metrics' | 'roots' | 'settings') => void;
+  activeRootId?: RootOsId;
+  onRootChange?: (rootId: RootOsId) => void;
+  onRequestFormatVfs?: () => void;
+  onOpenAbout?: () => void;
   systemMetrics?: SystemPerformanceMetrics;
   connectedWallet?: ConnectedWalletState | null;
   onOpenWalletModal?: () => void;
@@ -145,6 +150,10 @@ export default function Dashboard({
   onExecuteCommand,
   initialSubTab,
   onSubTabChange,
+  activeRootId = 'alpine319',
+  onRootChange,
+  onRequestFormatVfs,
+  onOpenAbout,
   systemMetrics,
   connectedWallet,
   onOpenWalletModal,
@@ -153,14 +162,35 @@ export default function Dashboard({
 }: DashboardProps) {
   // GUI Package list synced with installedPackages
   const [packages, setPackages] = useState<Package[]>(INITIAL_PACKAGES);
+  const [pkgSearchQuery, setPkgSearchQuery] = useState('');
+  const [pkgFilterMode, setPkgFilterMode] = useState<'all' | 'installed'>('all');
   const [rootFilesystems, setRootFilesystems] = useState<RootFS[]>([
-    { id: 'alpine319', name: 'Alpine Linux 3.19.1', version: 'v3.19', active: true, size: '5.2 MB', status: 'installed' },
-    { id: 'alpine314', name: 'Alpine Linux 3.14.8', version: 'v3.14', active: false, size: '4.8 MB', status: 'not-installed' },
-    { id: 'debian12', name: 'Debian 12 Minimal (VFS)', version: 'v12', active: false, size: '24.1 MB', status: 'not-installed' }
+    { id: 'alpine319', name: 'Alpine Linux 3.19.1', version: 'v3.19', active: activeRootId === 'alpine319', size: '5.2 MB', status: 'installed' },
+    { id: 'alpine314', name: 'Alpine Linux 3.14.8', version: 'v3.14', active: activeRootId === 'alpine314', size: '4.8 MB', status: 'not-installed' },
+    { id: 'debian12', name: 'Debian 12 Minimal (VFS)', version: 'v12', active: activeRootId === 'debian12', size: '24.1 MB', status: 'not-installed' }
   ]);
   const [sysCpu, setSysCpu] = useState(4.5);
   const [sysRam, setSysRam] = useState(132.8);
   const [sysUptime, setSysUptime] = useState(0);
+  const rootDownloadIntervalRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setRootFilesystems((prev) =>
+      prev.map((r) => ({
+        ...r,
+        status: r.id === activeRootId ? 'installed' : r.status,
+        active: r.id === activeRootId
+      }))
+    );
+  }, [activeRootId]);
+
+  useEffect(() => {
+    return () => {
+      if (rootDownloadIntervalRef.current !== null) {
+        window.clearInterval(rootDownloadIntervalRef.current);
+      }
+    };
+  }, []);
 
   // Sync package states when changed via CLI/shell
   useEffect(() => {
@@ -197,89 +227,97 @@ export default function Dashboard({
 
   const handleInstallPackage = (pkg: Package) => {
     if (pkg.installed) {
-      // Uninstall
+      if (pkg.name === 'curl') return;
       onExecuteCommand(`apk del ${pkg.name}`);
       setInstalledPackages(prev => prev.filter(p => p !== pkg.name));
     } else {
-      // Install
       onExecuteCommand(`apk add ${pkg.name}`);
-      setInstalledPackages(prev => [...prev, pkg.name]);
+      setInstalledPackages(prev => Array.from(new Set([...prev, pkg.name])));
     }
   };
 
+  const applyRootEnvironmentSwitch = (rootId: RootOsId, targetName: string) => {
+    const nowIso = new Date().toISOString();
+    const releaseText =
+      rootId === 'debian12'
+        ? 'Debian GNU/Linux 12 (bookworm)\n'
+        : rootId === 'alpine314'
+        ? '3.14.8\n'
+        : '3.19.1\n';
+    const hostText = rootId === 'debian12' ? 'ish-debian\n' : 'ish-alpine\n';
+
+    setFs((prev) => {
+      const updatedFs = {
+        ...prev,
+        '/etc/alpine-release': {
+          ...(prev['/etc/alpine-release'] || {
+            name: 'alpine-release',
+            type: 'file' as const,
+            parentPath: '/etc',
+            path: '/etc/alpine-release',
+            createdAt: nowIso
+          }),
+          content: releaseText,
+          size: releaseText.length,
+          modifiedAt: nowIso
+        },
+        '/etc/hostname': {
+          ...(prev['/etc/hostname'] || {
+            name: 'hostname',
+            type: 'file' as const,
+            parentPath: '/etc',
+            path: '/etc/hostname',
+            createdAt: nowIso
+          }),
+          content: hostText,
+          size: hostText.length,
+          modifiedAt: nowIso
+        }
+      };
+      savePersistedFS(updatedFs);
+      return updatedFs;
+    });
+
+    onRootChange?.(rootId);
+    setRootFilesystems((prev) =>
+      prev.map((r) => ({ ...r, status: r.id === rootId ? 'installed' : r.status, active: r.id === rootId }))
+    );
+    onExecuteCommand(
+      rootId === 'debian12'
+        ? 'echo "Switched active rootfs to Debian 12 Bookworm (your files & packages were preserved)" && uname -a'
+        : `echo "Booted into ${targetName} (your files & packages were preserved)" && cat /etc/alpine-release`
+    );
+  };
+
   const handleSwitchRoot = (rootId: string) => {
+    const typedRootId = rootId as RootOsId;
     const targetRoot = rootFilesystems.find(r => r.id === rootId);
     if (!targetRoot) return;
 
     if (targetRoot.status === 'not-installed') {
-      // Download flow
+      if (rootDownloadIntervalRef.current !== null) {
+        window.clearInterval(rootDownloadIntervalRef.current);
+      }
       setRootFilesystems(prev => prev.map(r => r.id === rootId ? { ...r, status: 'downloading', progress: 0 } : r));
       onExecuteCommand(`echo "Fetching root filesystem meta archive for ${targetRoot.name}..."`);
       
       let prog = 0;
-      const interval = setInterval(() => {
+      rootDownloadIntervalRef.current = window.setInterval(() => {
         prog += 25;
         setRootFilesystems(prev => prev.map(r => r.id === rootId ? { ...r, progress: prog } : r));
-        
-        onExecuteCommand(`echo "Unpacking rootfs layers: ${prog}% complete..."`);
 
         if (prog >= 100) {
-          clearInterval(interval);
-          setRootFilesystems(prev => prev.map(r => r.id === rootId ? { ...r, status: 'installed', active: true } : { ...r, active: false }));
-          onExecuteCommand(`echo "Rootfs: ${targetRoot.name} unpacked and ready."`);
-          setTimeout(() => {
-            onExecuteCommand(`neofetch`);
-          }, 300);
+          if (rootDownloadIntervalRef.current !== null) {
+            window.clearInterval(rootDownloadIntervalRef.current);
+            rootDownloadIntervalRef.current = null;
+          }
+          applyRootEnvironmentSwitch(typedRootId, targetRoot.name);
         }
-      }, 400);
+      }, 280);
       return;
     }
 
-    // Switch / Reboot flow
-    setRootFilesystems(prev => prev.map(r => ({ ...r, active: r.id === rootId })));
-    onExecuteCommand(`echo "Rebooting iSH kernel container with ${targetRoot.name}..."`);
-    
-    setTimeout(() => {
-      if (rootId === 'alpine319' || rootId === 'alpine314') {
-        setFs(getCleanInitialFS());
-        setInstalledPackages(['curl']);
-        onExecuteCommand(`clear`);
-        setTimeout(() => {
-          onExecuteCommand(`echo "Booted into ${targetRoot.name}"`);
-          onExecuteCommand(`neofetch`);
-        }, 200);
-      } else {
-        // Mock Debian
-        const debianFs = { ...getCleanInitialFS() };
-        debianFs['/etc/alpine-release'] = {
-          name: 'debian-release',
-          type: 'file',
-          content: 'Debian GNU/Linux 12 (bookworm)\n',
-          parentPath: '/etc',
-          path: '/etc/alpine-release',
-          size: 30,
-          createdAt: new Date().toISOString(),
-          modifiedAt: new Date().toISOString()
-        };
-        debianFs['/etc/hostname'] = {
-          name: 'hostname',
-          type: 'file',
-          content: 'ish-debian\n',
-          parentPath: '/etc',
-          path: '/etc/hostname',
-          size: 11,
-          createdAt: new Date().toISOString(),
-          modifiedAt: new Date().toISOString()
-        };
-        setFs(debianFs);
-        setInstalledPackages([]);
-        onExecuteCommand(`clear`);
-        setTimeout(() => {
-          onExecuteCommand(`echo "Welcome to Debian GNU/Linux 12 (bookworm) inside iSH!"`);
-          onExecuteCommand(`uname -a`);
-        }, 200);
-      }
-    }, 500);
+    applyRootEnvironmentSwitch(typedRootId, targetRoot.name);
   };
 
   const getUptimeString = () => {
@@ -296,7 +334,6 @@ export default function Dashboard({
     initialSubTab || 'workflows'
   );
   const [rootsSubTab, setRootsSubTab] = useState<'overview' | 'performance'>('overview');
-  const [workflowSearchQuery, setWorkflowSearchQuery] = useState('');
   const [soundEnabled, setSoundEnabledState] = useState<boolean>(() => getTerminalAudioEnabled());
   const [parsedProcesses, setParsedProcesses] = useState<ParsedPsRow[]>([]);
   const [processSearchQuery, setProcessSearchQuery] = useState('');
@@ -311,16 +348,14 @@ export default function Dashboard({
   const [clearRecallToo, setClearRecallToo] = useState<boolean>(false);
   const [historyNotice, setHistoryNotice] = useState<string | null>(null);
 
-  const setSubTab = (newTab: 'workflows' | 'bundles' | 'metrics' | 'roots' | 'settings') => {
-    setSubTabState(newTab);
-    onSubTabChange?.(newTab);
-  };
-
   useEffect(() => {
     if (initialSubTab && initialSubTab !== subTab) {
       setSubTabState(initialSubTab);
     }
-  }, [initialSubTab]);
+  }, [initialSubTab, subTab]);
+
+  // Keep onSubTabChange referenced if parent expects synchronization from nested actions
+  void onSubTabChange;
 
   useEffect(() => {
     const syncAudio = () => setSoundEnabledState(getTerminalAudioEnabled());
@@ -442,130 +477,19 @@ export default function Dashboard({
   ];
 
   return (
-    <div className="flex flex-col h-full space-y-3" id="ish-dashboard-container">
-      {/* Sub-tab Navigation with high contrast and legible typography */}
-      <div className="flex flex-wrap gap-1.5 bg-neutral-950 p-2 rounded-xl border border-neutral-800 shrink-0 select-none shadow-sm">
-        <button
-          onClick={() => setSubTab('workflows')}
-          className={`flex-1 min-w-[130px] py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
-            subTab === 'workflows'
-              ? 'bg-amber-600 text-white shadow-md shadow-amber-950/60 ring-1 ring-amber-400/50'
-              : 'bg-neutral-900 text-neutral-200 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-          }`}
-        >
-          <Zap size={15} className={subTab === 'workflows' ? 'text-amber-100 fill-amber-100 animate-pulse' : 'text-amber-400'} />
-          <span>Workflows</span>
-          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-            subTab === 'workflows' 
-              ? 'bg-amber-900/90 text-amber-100 border-amber-400/60' 
-              : 'bg-neutral-950 text-amber-300 border-amber-800/60'
-          }`}>
-            Hacking & Crypto
-          </span>
-        </button>
-
-        <button
-          onClick={() => setSubTab('bundles')}
-          className={`flex-1 min-w-[120px] py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
-            subTab === 'bundles'
-              ? 'bg-rose-600 text-white shadow-md shadow-rose-950/60 ring-1 ring-rose-400/50'
-              : 'bg-neutral-900 text-neutral-200 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-          }`}
-        >
-          <ShieldAlert size={15} className={subTab === 'bundles' ? 'animate-pulse text-white' : 'text-rose-400'} />
-          <span>apk Bundles</span>
-          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-            subTab === 'bundles' 
-              ? 'bg-rose-900/90 text-rose-100 border-rose-400/60' 
-              : 'bg-neutral-950 text-rose-300 border-rose-800/60'
-          }`}>
-            Security
-          </span>
-        </button>
-
-        <button
-          onClick={() => setSubTab('metrics')}
-          className={`flex-1 min-w-[120px] py-2 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
-            subTab === 'metrics'
-              ? 'bg-indigo-600 text-white shadow-md shadow-indigo-950/60 ring-1 ring-indigo-400/50'
-              : 'bg-neutral-900 text-neutral-200 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-          }`}
-        >
-          <Cpu size={15} className={subTab === 'metrics' ? 'text-white' : 'text-indigo-400'} />
-          <span>Packages & Metrics</span>
-        </button>
-
-        <button
-          onClick={() => setSubTab('roots')}
-          className={`flex-1 min-w-[100px] py-2 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
-            subTab === 'roots'
-              ? 'bg-emerald-600 text-white shadow-md shadow-emerald-950/60 ring-1 ring-emerald-400/50'
-              : 'bg-neutral-900 text-neutral-200 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-          }`}
-        >
-          <Layers size={15} className={subTab === 'roots' ? 'text-white' : 'text-emerald-400'} />
-          <span>Roots &amp; OS</span>
-        </button>
-
-        <button
-          id="dashboard-tab-settings"
-          onClick={() => setSubTab('settings')}
-          className={`flex-1 min-w-[95px] py-2 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
-            subTab === 'settings'
-              ? 'bg-indigo-600 text-white shadow-md shadow-indigo-950/60 ring-1 ring-indigo-400/50'
-              : 'bg-neutral-900 text-neutral-200 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-          }`}
-        >
-          <Settings size={15} className={subTab === 'settings' ? 'text-white' : 'text-indigo-400'} />
-          <span>Settings</span>
-        </button>
-      </div>
-
-      {/* Tab Contents */}
+    <div className="flex flex-col h-full" id="ish-dashboard-container">
+      {/* Tab Contents (single unified navigation controlled at panel top) */}
       <div className="flex-1 overflow-y-auto pr-0.5">
         {subTab === 'workflows' && (
-          <div className="space-y-3">
-            {/* Search input above Workflows list */}
-            <div className="bg-neutral-900/70 border border-neutral-800 rounded-xl p-2.5 flex items-center gap-2 shadow-sm">
-              <div className="relative flex-1">
-                <Search
-                  size={14}
-                  className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none"
-                />
-                <input
-                  id="dashboard-workflows-search-input"
-                  type="text"
-                  value={workflowSearchQuery}
-                  onChange={(e) => setWorkflowSearchQuery(e.target.value)}
-                  placeholder="Filter hacking or crypto workflows by name or category (e.g. hacking, crypto, rsa, recon)..."
-                  className="w-full bg-neutral-950 border border-neutral-700/80 focus:border-amber-500 focus:ring-1 focus:ring-amber-500/40 rounded-lg pl-9 pr-8 py-2 text-xs text-neutral-100 placeholder-neutral-500 outline-none"
-                />
-                {workflowSearchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setWorkflowSearchQuery('')}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
-                    title="Clear workflow filter"
-                    aria-label="Clear workflow filter"
-                  >
-                    <X size={13} />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <Workflows
-              installedPackages={installedPackages}
-              setInstalledPackages={setInstalledPackages}
-              onExecuteCommand={onExecuteCommand}
-              externalSearchQuery={workflowSearchQuery}
-              onExternalSearchChange={setWorkflowSearchQuery}
-              connectedWallet={connectedWallet}
-              onOpenWalletModal={onOpenWalletModal}
-              onOpenTransferModal={onOpenTransferModal}
-              onOpenSeedVault={onOpenSeedVault}
-            />
-          </div>
+          <Workflows
+            installedPackages={installedPackages}
+            setInstalledPackages={setInstalledPackages}
+            onExecuteCommand={onExecuteCommand}
+            connectedWallet={connectedWallet}
+            onOpenWalletModal={onOpenWalletModal}
+            onOpenTransferModal={onOpenTransferModal}
+            onOpenSeedVault={onOpenSeedVault}
+          />
         )}
 
         {subTab === 'bundles' && (
@@ -577,116 +501,191 @@ export default function Dashboard({
         )}
 
         {subTab === 'metrics' && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-      {/* Metrics Dial / System Status card */}
-      <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 flex flex-col justify-between space-y-4 shadow-md">
-        <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
-          <div className="flex items-center space-x-2">
-            <Cpu size={18} className="text-indigo-400" />
-            <h3 className="text-sm font-semibold text-neutral-200">Simulated Kernel Metrics</h3>
-          </div>
-          <span className="text-[10px] bg-indigo-900/40 text-indigo-300 px-2 py-0.5 rounded font-mono">iSH-JIT x86 Engine</span>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 flex-1 items-center">
-          {/* CPU Meter */}
-          <div className="bg-neutral-950/40 border border-neutral-800/40 rounded-xl p-3 text-center flex flex-col items-center justify-center space-y-1">
-            <CpuIcon size={18} className="text-indigo-400 animate-pulse" />
-            <span className="text-[10px] text-neutral-400">Virtual CPU Usage</span>
-            <span className="text-xl font-bold font-mono tabular-nums text-neutral-100">{activeCpu.toFixed(1)}%</span>
-            <div className="w-full bg-neutral-800 h-1.5 rounded-full overflow-hidden mt-1">
-              <div className="bg-indigo-500 h-full transition-all duration-500" style={{ width: `${activeCpu}%` }}></div>
-            </div>
-          </div>
-
-          {/* RAM Meter */}
-          <div className="bg-neutral-950/40 border border-neutral-800/40 rounded-xl p-3 text-center flex flex-col items-center justify-center space-y-1">
-            <HardDrive size={18} className="text-indigo-400" />
-            <span className="text-[10px] text-neutral-400">Memory (Allocated)</span>
-            <span className="text-xl font-bold font-mono tabular-nums text-neutral-100">{activeRam.toFixed(0)} / {activeRamTotal} MB</span>
-            <div className="w-full bg-neutral-800 h-1.5 rounded-full overflow-hidden mt-1">
-              <div className="bg-indigo-500 h-full transition-all duration-500" style={{ width: `${(activeRam / activeRamTotal) * 100}%` }}></div>
-            </div>
-          </div>
-        </div>
-
-        <div className="border-t border-neutral-800/60 pt-2 flex justify-between items-center text-xs text-neutral-400">
-          <span>Uptime: <span className="font-mono text-neutral-200">{getUptimeString()}</span></span>
-          <span className="flex items-center text-[10px] text-neutral-500 font-mono">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 mr-1.5 animate-ping"></span>
-            ACTIVE EMULATOR
-          </span>
-        </div>
-      </div>
-
-      {/* Package Manager GUI card */}
-      <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 flex flex-col space-y-3 shadow-md" id="gui-apk-packages">
-        <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
-          <div className="flex items-center space-x-2">
-            <Sliders size={18} className="text-indigo-400" />
-            <h3 className="text-sm font-semibold text-neutral-200">apk Package Manager GUI</h3>
-          </div>
-          <span className="text-[10px] text-neutral-500">Dual-Synced</span>
-        </div>
-
-        <div className="flex-1 overflow-y-auto min-h-[180px] max-h-[300px] space-y-2 pr-1">
-          {packages.map(pkg => {
-            const canRun = pkg.installed;
-            return (
-              <div key={pkg.name} className="flex items-center justify-between p-2 rounded-lg bg-neutral-950/40 border border-neutral-800/60 text-xs">
-                <div>
-                  <div className="flex items-center space-x-1.5">
-                    <span className="font-semibold text-neutral-200">{pkg.name}</span>
-                    <span className="text-[9px] text-neutral-500">{pkg.version}</span>
-                  </div>
-                  <p className="text-[10px] text-neutral-400 truncate max-w-[160px] md:max-w-[200px]">{pkg.description}</p>
-                </div>
+          <div className="space-y-4">
+            {/* Package Manager GUI card with Live Search & Installed Filter */}
+            <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 flex flex-col space-y-3" id="gui-apk-packages">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-800 pb-2.5">
                 <div className="flex items-center space-x-2">
-                  <span className="text-[9px] text-neutral-500 font-mono">{pkg.size}</span>
-                  <button
-                    onClick={() => handleInstallPackage(pkg)}
-                    className={`px-2.5 py-1 rounded font-semibold text-[10px] transition-colors ${pkg.installed ? 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300' : 'bg-indigo-600 hover:bg-indigo-500 text-white'}`}
-                  >
-                    {pkg.installed ? 'Uninstall' : 'Install'}
-                  </button>
+                  <Sliders size={16} className="text-indigo-400" />
+                  <h3 className="text-sm font-semibold text-neutral-100">apk Package Manager</h3>
+                  <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-indigo-950/70 text-indigo-300 border border-indigo-800/60">
+                    {installedPackages.length} installed
+                  </span>
+                </div>
+                <div className="flex items-center gap-1">
+                  {(['all', 'installed'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setPkgFilterMode(mode)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer transition-colors ${
+                        pkgFilterMode === mode
+                          ? 'bg-indigo-600 text-white border-indigo-400'
+                          : 'bg-neutral-950 text-neutral-400 hover:text-neutral-200 border-neutral-800'
+                      }`}
+                    >
+                      {mode === 'all' ? `All (${packages.length})` : `Installed (${packages.filter(p => p.installed).length})`}
+                    </button>
+                  ))}
                 </div>
               </div>
-            );
-          })}
-        </div>
-      </div>
 
-      {/* Quick recipes recipe list */}
-      <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 flex flex-col justify-between space-y-3 shadow-md">
-        <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
-          <div className="flex items-center space-x-2">
-            <TermIcon size={18} className="text-indigo-400" />
-            <h3 className="text-sm font-semibold text-neutral-200">Terminal Shell Recipes</h3>
-          </div>
-          <span className="text-[10px] text-neutral-500">Click to execute</span>
-        </div>
+              <div className="relative">
+                <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none" />
+                <input
+                  id="apk-packages-search-input"
+                  type="text"
+                  value={pkgSearchQuery}
+                  onChange={(e) => setPkgSearchQuery(e.target.value)}
+                  placeholder="Search apk packages (e.g. nmap, openssl, sqlmap, jq)..."
+                  className="w-full bg-neutral-950 border border-neutral-800 focus:border-indigo-500 rounded-lg pl-8 pr-8 py-1.5 text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+                />
+                {pkgSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setPkgSearchQuery('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
+                    aria-label="Clear package filter"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
 
-        <div className="flex-1 overflow-y-auto min-h-[180px] max-h-[300px] grid grid-cols-2 gap-1.5 p-1">
-          {recipes.map((recipe, idx) => {
-            const isMissingDep = recipe.requires && !installedPackages.includes(recipe.requires);
-            return (
-              <button
-                key={idx}
-                onClick={() => onExecuteCommand(recipe.cmd)}
-                className={`p-2 rounded-lg border text-left text-[11px] transition-all flex flex-col justify-between ${isMissingDep ? 'border-dashed border-neutral-800/60 bg-neutral-950/20 text-neutral-500 hover:border-indigo-800/40 hover:bg-indigo-950/10' : 'border-neutral-800/60 bg-neutral-950/40 text-neutral-300 hover:border-indigo-500/40 hover:bg-indigo-950/20'}`}
-              >
-                <div className="font-semibold truncate">{recipe.label}</div>
-                <div className="font-mono text-[9px] text-indigo-400 mt-1 flex items-center justify-between w-full">
-                  <span className="truncate">$ {recipe.cmd}</span>
-                  <Play size={8} className="text-indigo-500 ml-1 shrink-0" />
+              <div className="overflow-y-auto max-h-[300px] space-y-1.5 pr-1">
+                {(() => {
+                  const q = pkgSearchQuery.trim().toLowerCase();
+                  const visiblePackages = packages.filter((pkg) => {
+                    if (pkgFilterMode === 'installed' && !pkg.installed) return false;
+                    if (!q) return true;
+                    return (
+                      pkg.name.toLowerCase().includes(q) ||
+                      pkg.description.toLowerCase().includes(q) ||
+                      pkg.category.toLowerCase().includes(q)
+                    );
+                  });
+
+                  if (visiblePackages.length === 0) {
+                    return (
+                      <div className="py-6 text-center text-xs text-neutral-400 bg-neutral-950/40 border border-dashed border-neutral-800 rounded-lg">
+                        No packages match your filter.
+                      </div>
+                    );
+                  }
+
+                  return visiblePackages.map((pkg) => (
+                    <div
+                      key={pkg.name}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-neutral-950/50 border border-neutral-800/70 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center space-x-1.5">
+                          <span className="font-semibold font-mono text-neutral-100">{pkg.name}</span>
+                          <span className="text-[10px] text-neutral-500 font-mono">{pkg.version}</span>
+                        </div>
+                        <p className="text-[11px] text-neutral-400 truncate">{pkg.description}</p>
+                      </div>
+                      <div className="flex items-center space-x-2 shrink-0">
+                        <span className="text-[10px] text-neutral-500 font-mono tabular-nums">{pkg.size}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleInstallPackage(pkg)}
+                          disabled={pkg.name === 'curl' && pkg.installed}
+                          className={`px-2.5 py-1 rounded-md font-semibold text-[11px] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                            pkg.installed
+                              ? 'bg-neutral-800 hover:bg-rose-950/80 text-neutral-200 hover:text-rose-200 border border-neutral-700'
+                              : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                          }`}
+                        >
+                          {pkg.name === 'curl' && pkg.installed ? 'Core' : pkg.installed ? 'Remove' : 'Install'}
+                        </button>
+                      </div>
+                    </div>
+                  ));
+                })()}
+              </div>
+            </div>
+
+            {/* Simulated Kernel Metrics & Quick Recipes */}
+            <div className="grid grid-cols-1 2xl:grid-cols-2 gap-4">
+              {/* Metrics Dial / System Status card */}
+              <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 flex flex-col justify-between space-y-3">
+                <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
+                  <div className="flex items-center space-x-2">
+                    <Cpu size={16} className="text-indigo-400" />
+                    <h3 className="text-sm font-semibold text-neutral-100">Kernel &amp; Runtime Metrics</h3>
+                  </div>
+                  <span className="text-[10px] bg-indigo-950/70 text-indigo-300 px-2 py-0.5 rounded border border-indigo-800/50 font-mono">
+                    iSH-JIT x86
+                  </span>
                 </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-    )}
+
+                <div className="grid grid-cols-2 gap-3 items-center">
+                  <div className="bg-neutral-950/50 border border-neutral-800/60 rounded-xl p-3 text-center flex flex-col items-center justify-center space-y-1">
+                    <CpuIcon size={16} className="text-indigo-400" />
+                    <span className="text-[10px] text-neutral-400">Virtual CPU</span>
+                    <span className="text-lg font-bold font-mono tabular-nums text-neutral-100">{activeCpu.toFixed(1)}%</span>
+                    <div className="w-full bg-neutral-800 h-1.5 rounded-full overflow-hidden mt-1">
+                      <div className="bg-indigo-500 h-full transition-all duration-500" style={{ width: `${activeCpu}%` }} />
+                    </div>
+                  </div>
+
+                  <div className="bg-neutral-950/50 border border-neutral-800/60 rounded-xl p-3 text-center flex flex-col items-center justify-center space-y-1">
+                    <HardDrive size={16} className="text-indigo-400" />
+                    <span className="text-[10px] text-neutral-400">Allocated Memory</span>
+                    <span className="text-lg font-bold font-mono tabular-nums text-neutral-100">{activeRam.toFixed(0)}/{activeRamTotal} MB</span>
+                    <div className="w-full bg-neutral-800 h-1.5 rounded-full overflow-hidden mt-1">
+                      <div className="bg-indigo-500 h-full transition-all duration-500" style={{ width: `${(activeRam / activeRamTotal) * 100}%` }} />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border-t border-neutral-800/60 pt-2 flex justify-between items-center text-xs text-neutral-400">
+                  <span>Uptime: <span className="font-mono tabular-nums text-neutral-200">{getUptimeString()}</span></span>
+                  <span className="flex items-center text-[10px] text-emerald-400 font-mono">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 mr-1.5" />
+                    ACTIVE
+                  </span>
+                </div>
+              </div>
+
+              {/* Quick recipes recipe list */}
+              <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 flex flex-col justify-between space-y-3">
+                <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
+                  <div className="flex items-center space-x-2">
+                    <TermIcon size={16} className="text-indigo-400" />
+                    <h3 className="text-sm font-semibold text-neutral-100">Quick Shell Recipes</h3>
+                  </div>
+                  <span className="text-[10px] text-neutral-500">Click to run</span>
+                </div>
+
+                <div className="overflow-y-auto max-h-[260px] grid grid-cols-2 gap-1.5">
+                  {recipes.map((recipe, idx) => {
+                    const isMissingDep = recipe.requires && !installedPackages.includes(recipe.requires);
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => onExecuteCommand(recipe.cmd)}
+                        className={`p-2 rounded-lg border text-left text-[11px] transition-colors flex flex-col justify-between cursor-pointer ${
+                          isMissingDep
+                            ? 'border-dashed border-neutral-800 bg-neutral-950/30 text-neutral-400 hover:border-indigo-700/60 hover:text-neutral-200'
+                            : 'border-neutral-800 bg-neutral-950/50 text-neutral-200 hover:border-indigo-500/60 hover:bg-indigo-950/20'
+                        }`}
+                      >
+                        <div className="font-semibold truncate">{recipe.label}</div>
+                        <div className="font-mono text-[10px] text-indigo-400 mt-1 flex items-center justify-between w-full">
+                          <span className="truncate">$ {recipe.cmd}</span>
+                          <Play size={9} className="text-indigo-400 ml-1 shrink-0" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
       {subTab === 'roots' && (
         <div className="space-y-4">
@@ -1170,8 +1169,8 @@ export default function Dashboard({
                               : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                           }`}
                         >
-                          {!isInstalled && <RefreshCw size={10} className="animate-spin mr-1" />}
-                          <span>{isActive ? 'Active (Click to Reboot)' : isInstalled ? 'Switch to Environment' : 'Download and Boot'}</span>
+                          {!isInstalled && <Download size={10} className="mr-1" />}
+                          <span>{isActive ? 'Active (Reboot)' : isInstalled ? 'Switch Environment' : 'Download & Boot'}</span>
                         </button>
                       )}
                     </div>
@@ -1179,6 +1178,9 @@ export default function Dashboard({
                 );
               })}
             </div>
+            <p className="text-[11px] text-neutral-400">
+              Switching OS environments updates release metadata while preserving your files and installed apk packages.
+            </p>
           </div>
             </div>
           )}
@@ -1288,15 +1290,15 @@ export default function Dashboard({
                   <div className="flex bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
                     <button 
                       onClick={() => setFontSize(Math.max(10, fontSize - 1))}
-                      className="px-2 py-1.5 hover:bg-neutral-800 text-neutral-300 font-bold border-r border-neutral-800"
+                      className="px-2 py-1.5 hover:bg-neutral-800 text-neutral-300 font-bold border-r border-neutral-800 cursor-pointer"
                       title="Smaller"
                     >
                       -
                     </button>
-                    <span className="px-2.5 py-1.5 text-neutral-200 font-bold font-mono">{fontSize}px</span>
+                    <span className="px-2.5 py-1.5 text-neutral-200 font-bold font-mono tabular-nums">{fontSize}px</span>
                     <button 
                       onClick={() => setFontSize(Math.min(22, fontSize + 1))}
-                      className="px-2 py-1.5 hover:bg-neutral-800 text-neutral-300 font-bold"
+                      className="px-2 py-1.5 hover:bg-neutral-800 text-neutral-300 font-bold cursor-pointer"
                       title="Larger"
                     >
                       +
@@ -1304,6 +1306,46 @@ export default function Dashboard({
                   </div>
                 </div>
               </div>
+            </div>
+          </div>
+
+          {/* Workspace Maintenance & Danger Zone */}
+          <div className="bg-neutral-900/40 border border-neutral-800/80 rounded-xl p-4 flex flex-col space-y-3" id="settings-workspace-card">
+            <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
+              <div className="flex items-center space-x-2">
+                <AlertTriangle size={16} className="text-amber-400" />
+                <h3 className="text-sm font-semibold text-neutral-200">Workspace &amp; Reset</h3>
+              </div>
+              {onOpenAbout && (
+                <button
+                  type="button"
+                  onClick={onOpenAbout}
+                  className="text-[11px] text-indigo-400 hover:text-indigo-300 flex items-center space-x-1 cursor-pointer"
+                >
+                  <Info size={12} />
+                  <span>About iSH</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-neutral-950/60 border border-neutral-800/80 rounded-xl p-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-neutral-100">Format Root Filesystem</div>
+                <p className="text-[11px] text-neutral-400">
+                  Reset VFS files and installed packages back to default Alpine v3.19.
+                </p>
+              </div>
+              {onRequestFormatVfs && (
+                <button
+                  type="button"
+                  id="settings-format-vfs-btn"
+                  onClick={onRequestFormatVfs}
+                  className="px-3 py-1.5 rounded-lg bg-rose-950/80 hover:bg-rose-700 text-rose-200 hover:text-white border border-rose-700/70 text-xs font-semibold flex items-center space-x-1.5 cursor-pointer transition-colors"
+                >
+                  <Trash2 size={13} />
+                  <span>Format VFS</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

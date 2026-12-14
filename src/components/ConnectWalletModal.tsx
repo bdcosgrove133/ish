@@ -9,11 +9,15 @@ import {
   EvmSweepEstimate,
   SavedWalletTarget,
   formatBigIntUnits,
+  formatWalletError,
   getEvmChainMeta,
   getMetaMaskDeepLink,
+  getMetaMaskSendDeepLink,
   isEmbeddedIframe,
   isMetaMaskProvider,
   loadSavedWalletTargets,
+  normalizeWalletAddressInput,
+  parseDecimalUnitsToBigInt,
   removeSavedWalletTarget,
   saveWalletTarget,
   shortenWalletAddress
@@ -33,12 +37,15 @@ import {
   scanWorkspaceForSeedPhrases,
   searchSeedVaultEntries
 } from '../utils/seedVault';
-import { copyDataToClipboard } from '../utils/clipboard';
+import { copyDataToClipboard, readDataFromClipboard } from '../utils/clipboard';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   BookmarkPlus,
   Check,
+  CheckCircle2,
+  Clipboard,
   Coins,
   Copy,
   Download,
@@ -157,16 +164,16 @@ export default function ConnectWalletModal({
     () => `iSH Web Terminal verification (${new Date().toISOString().slice(0, 10)})`
   );
 
-  // MetaMask Quick-Add & Address Book states
+  // Unified Quick-Add & Address Book states
   const [savedTargets, setSavedTargets] = useState<SavedWalletTarget[]>(() =>
     loadSavedWalletTargets()
   );
-  const [showMetaMaskManualAdd, setShowMetaMaskManualAdd] = useState(false);
-  const [mmManualLabel, setMmManualLabel] = useState('My MetaMask Wallet');
-  const [mmManualAddress, setMmManualAddress] = useState('');
+  const [mmManualLabel, setMmManualLabel] = useState('');
   const [mmManualNotice, setMmManualNotice] = useState<{ text: string; isError?: boolean } | null>(
     null
   );
+  const [requestingAccounts, setRequestingAccounts] = useState(false);
+  const [showWatchSwitcher, setShowWatchSwitcher] = useState(false);
 
   // Transfer Everything Over states
   const [transferDestInput, setTransferDestInput] = useState('');
@@ -195,6 +202,11 @@ export default function ConnectWalletModal({
     Array<{ id: string; summary: string; txHash: string; explorerTxUrl: string; time: string }>
   >([]);
 
+  // Transfer Stepper navigation states
+  const [transferStep, setTransferStep] = useState<1 | 2 | 3>(1);
+  const [transferViewMode, setTransferViewMode] = useState<'guided' | 'all'>('guided');
+  const [transferAssetTab, setTransferAssetTab] = useState<'native' | 'tokens'>('native');
+
   // Bitcoin / Electrum sweep helper state
   const [btcDestInput, setBtcDestInput] = useState('');
 
@@ -221,19 +233,41 @@ export default function ConnectWalletModal({
   onEstimateSweepRef.current = onEstimateSweep;
   const onScanChainTokensRef = useRef(onScanChainTokens);
   onScanChainTokensRef.current = onScanChainTokens;
+  const connectedWalletRef = useRef(connectedWallet);
+  connectedWalletRef.current = connectedWallet;
+  const wasOpenRef = useRef(false);
+  const prevStep1CompleteRef = useRef(false);
+  const prefilledTransferDestRef = useRef(false);
 
   useEffect(() => {
-    if (isOpen) {
-      setModalTab(initialTab);
-      if (initialDestAddress && initialDestAddress.trim()) {
-        const cleanDest = initialDestAddress.trim();
-        const check = validateWalletAddress(cleanDest);
-        if (check.network === 'bitcoin') {
-          setBtcDestInput(cleanDest);
-        } else {
-          setTransferDestInput(cleanDest);
-        }
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    const activeWallet = connectedWalletRef.current;
+
+    setModalTab(initialTab);
+    if (initialDestAddress && initialDestAddress.trim()) {
+      const cleanDest = initialDestAddress.trim();
+      const check = validateWalletAddress(cleanDest);
+      if (check.network === 'bitcoin') {
+        setBtcDestInput(cleanDest);
+      } else {
+        setTransferDestInput(cleanDest);
       }
+      setTransferStep(3);
+    } else if (justOpened) {
+      if (activeWallet && !activeWallet.isWatchOnly && activeWallet.ecosystem === 'evm') {
+        setTransferStep(2);
+      } else {
+        setTransferStep(1);
+      }
+    }
+
+    if (justOpened) {
       setSeedEntries(loadSavedSeedEntries());
       setSavedTargets(loadSavedWalletTargets());
       setMmManualNotice(null);
@@ -256,14 +290,44 @@ export default function ConnectWalletModal({
   }, []);
 
   useEffect(() => {
-    if (isOpen && modalTab === 'connect' && !connectedWallet) {
+    if (isOpen && (!connectedWallet || connectedWallet.isWatchOnly)) {
       onRefreshDiscovery();
     }
-  }, [isOpen, modalTab, connectedWallet, onRefreshDiscovery]);
+  }, [isOpen, modalTab, connectedWallet?.isWatchOnly, onRefreshDiscovery]);
 
-  // Pre-fill transfer destination from saved MetaMask wallets if empty
   useEffect(() => {
-    if (!isOpen || modalTab !== 'transfer') return;
+    if (!isOpen || (connectedWallet && !connectedWallet.isWatchOnly) || isEmbeddedIframe()) return;
+    const handleFocusOrProvider = () => {
+      onRefreshDiscovery();
+    };
+    window.addEventListener('focus', handleFocusOrProvider);
+    window.addEventListener('eip6963:announceProvider', handleFocusOrProvider);
+    return () => {
+      window.removeEventListener('focus', handleFocusOrProvider);
+      window.removeEventListener('eip6963:announceProvider', handleFocusOrProvider);
+    };
+  }, [isOpen, connectedWallet?.isWatchOnly, onRefreshDiscovery]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isOpen, onClose]);
+
+  // Pre-fill transfer destination once when entering Transfer tab with an empty destination
+  useEffect(() => {
+    if (!isOpen || modalTab !== 'transfer') {
+      prefilledTransferDestRef.current = false;
+      return;
+    }
+    if (prefilledTransferDestRef.current) return;
+    prefilledTransferDestRef.current = true;
+    if (initialDestAddress && initialDestAddress.trim()) return;
     if (!transferDestInput.trim()) {
       const savedMm = savedTargets.find(
         (t) =>
@@ -279,44 +343,59 @@ export default function ConnectWalletModal({
         if (alt) setTransferDestInput(alt);
       }
     }
-  }, [isOpen, modalTab, savedTargets, connectedWallet, transferDestInput]);
+  }, [isOpen, modalTab, savedTargets, connectedWallet, initialDestAddress, transferDestInput]);
 
   const transferUseMaxRef = useRef(transferUseMax);
   transferUseMaxRef.current = transferUseMax;
 
-  // Auto-estimate sweep gas when Transfer tab is active on EVM (using stable ref to avoid metric-tick RPC loops)
+  // Auto-estimate sweep gas when Transfer tab is active on EVM (debounced to prevent per-keystroke RPC spam)
   useEffect(() => {
     if (!isOpen || modalTab !== 'transfer') return;
     const estimateFn = onEstimateSweepRef.current;
     if (!connectedWallet || connectedWallet.ecosystem !== 'evm' || !estimateFn) {
       setSweepEstimate(null);
+      setEstimatingSweep(false);
       return;
     }
+
+    const cleanDest = normalizeWalletAddressInput(transferDestInput);
+    if (cleanDest) {
+      const check = validateWalletAddress(cleanDest);
+      if (!check.valid || check.network !== 'ethereum') {
+        setEstimatingSweep(false);
+        return;
+      }
+    }
+
     let cancelled = false;
-    setEstimatingSweep(true);
-    estimateFn(transferDestInput)
-      .then((est) => {
-        if (!cancelled) {
-          setSweepEstimate(est);
-          if (transferUseMaxRef.current) {
-            if (est.maxSendableWei > 0n) {
-              setTransferAmountInput(est.maxSendableFormatted);
-            } else {
-              setTransferUseMax(false);
+    const timer = window.setTimeout(() => {
+      setEstimatingSweep(true);
+      estimateFn(cleanDest)
+        .then((est) => {
+          if (!cancelled) {
+            setSweepEstimate(est);
+            if (transferUseMaxRef.current) {
+              if (est.maxSendableWei > 0n) {
+                setTransferAmountInput(est.maxSendableFormatted);
+              } else {
+                setTransferUseMax(false);
+              }
             }
           }
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setSweepEstimate(null);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setEstimatingSweep(false);
-      });
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSweepEstimate(null);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setEstimatingSweep(false);
+        });
+    }, cleanDest ? 320 : 60);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [
     isOpen,
@@ -384,9 +463,42 @@ export default function ConnectWalletModal({
   );
 
   const destValidation = useMemo(() => {
-    if (!transferDestInput.trim()) return null;
-    return validateWalletAddress(transferDestInput.trim());
+    const normalized = normalizeWalletAddressInput(transferDestInput);
+    if (!normalized) return null;
+    return validateWalletAddress(normalized);
   }, [transferDestInput]);
+
+  const watchValidation = useMemo(() => {
+    const normalized = normalizeWalletAddressInput(watchInput);
+    if (!normalized) return null;
+    return validateWalletAddress(normalized);
+  }, [watchInput]);
+
+  const isStep1Complete = Boolean(
+    connectedWallet && !connectedWallet.isWatchOnly && connectedWallet.ecosystem === 'evm'
+  );
+  const isStep2Complete = Boolean(
+    destValidation?.valid &&
+      destValidation.network === 'ethereum' &&
+      (!connectedWallet ||
+        normalizeWalletAddressInput(transferDestInput).toLowerCase() !==
+          connectedWallet.address.toLowerCase())
+  );
+  const parsedTransferWei = parseDecimalUnitsToBigInt(transferAmountInput, 18);
+  const isStep3Complete = Boolean(
+    isStep1Complete &&
+      isStep2Complete &&
+      (transferUseMax || (parsedTransferWei !== null && parsedTransferWei > 0n))
+  );
+
+  // Auto-advance from Step 1 -> Step 2 once a live EVM wallet connects while user is on Step 1
+  useEffect(() => {
+    const prev = prevStep1CompleteRef.current;
+    prevStep1CompleteRef.current = isStep1Complete;
+    if (isOpen && modalTab === 'transfer' && !prev && isStep1Complete && transferStep === 1) {
+      setTransferStep(2);
+    }
+  }, [isOpen, modalTab, isStep1Complete, transferStep]);
 
   if (!isOpen) return null;
 
@@ -397,8 +509,6 @@ export default function ConnectWalletModal({
   const metaMaskDeepLink = getMetaMaskDeepLink();
 
   const evmProviders = discoveredProviders.filter((p) => p.ecosystem === 'evm');
-  const solanaProviders = discoveredProviders.filter((p) => p.ecosystem === 'solana');
-  const bitcoinProviders = discoveredProviders.filter((p) => p.ecosystem === 'bitcoin');
 
   const activeChainId = (connectedWallet?.chainId || '0x1').toLowerCase();
   const chainTokenPresets = COMMON_EVM_TOKENS[activeChainId] || COMMON_EVM_TOKENS['0x1'] || [];
@@ -428,65 +538,118 @@ export default function ConnectWalletModal({
     label: string,
     watchImmediately = false
   ) => {
-    const check = validateWalletAddress(address.trim());
+    const clean = normalizeWalletAddressInput(address);
+    const check = validateWalletAddress(clean);
     if (!check.valid || check.network !== 'ethereum') {
-      setMmManualNotice({
-        text: check.valid
-          ? `MetaMask uses Ethereum/EVM (0x...) addresses, not ${check.networkLabel}.`
-          : check.reason,
-        isError: true
-      });
+      const msg = check.valid
+        ? `MetaMask uses Ethereum/EVM (0x...) addresses, not ${check.networkLabel}.`
+        : check.reason;
+      setMmManualNotice({ text: msg, isError: true });
+      setTransferNotice({ text: msg, isError: true });
       return;
     }
     const res = saveWalletTarget({
       label: label.trim() || 'MetaMask Wallet',
-      address: address.trim(),
+      address: clean,
       isMetaMask: true
     });
     if (res.error) {
       setMmManualNotice({ text: res.error, isError: true });
+      setTransferNotice({ text: res.error, isError: true });
       return;
     }
     setSavedTargets(res.targets);
-    setMmManualNotice({
-      text: `Saved "${res.target?.label}" (${shortenWalletAddress(address.trim())})${
-        watchImmediately ? ' and linked Watch-Only.' : ' for quick transfers.'
-      }`
-    });
+    const okMsg = `Saved "${res.target?.label}" (${shortenWalletAddress(clean)})${
+      watchImmediately ? ' and linked account.' : ' for quick transfers.'
+    }`;
+    setMmManualNotice({ text: okMsg });
+    if (!watchImmediately) {
+      setTransferNotice({ text: okMsg });
+    }
     if (watchImmediately) {
-      // Avoid setting transfer destination equal to the source account being watched
       setTransferDestInput((prev) =>
-        prev.trim().toLowerCase() === address.trim().toLowerCase() ? '' : prev
+        normalizeWalletAddressInput(prev).toLowerCase() === clean.toLowerCase() ? '' : prev
       );
-      onConnectWatchOnly(address.trim(), res.target?.label || 'MetaMask (Watch-Only)');
+      onConnectWatchOnly(clean, res.target?.label || 'MetaMask (Watch-Only)');
     } else {
-      setTransferDestInput(address.trim());
+      setTransferDestInput(clean);
+    }
+  };
+
+  const handleRequestAccountsClick = async () => {
+    if (!onRequestMetaMaskAccounts || requestingAccounts) return;
+    setRequestingAccounts(true);
+    try {
+      await onRequestMetaMaskAccounts();
+    } finally {
+      setRequestingAccounts(false);
     }
   };
 
   const handleWatchOnlySubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = watchInput.trim();
+    const clean = normalizeWalletAddressInput(watchInput);
     if (!clean) return;
-    if (saveWatchToBook) {
-      const check = validateWalletAddress(clean);
-      if (check.valid) {
-        const res = saveWalletTarget({
-          label: `${check.networkLabel} Watch Wallet`,
-          address: clean,
-          isMetaMask: check.network === 'ethereum'
-        });
-        setSavedTargets(res.targets);
-      }
+    const check = validateWalletAddress(clean);
+    if (!check.valid) {
+      setMmManualNotice({
+        text: check.reason || 'Enter a valid EVM (0x...), Bitcoin, or Solana address.',
+        isError: true
+      });
+      return;
     }
-    onConnectWatchOnly(clean);
+    const resolvedLabel =
+      mmManualLabel.trim() ||
+      (check.network === 'ethereum' ? 'MetaMask Watch Wallet' : `${check.networkLabel} Watch Wallet`);
+    if (saveWatchToBook) {
+      const res = saveWalletTarget({
+        label: resolvedLabel,
+        address: clean,
+        isMetaMask: check.network === 'ethereum'
+      });
+      setSavedTargets(res.targets);
+    }
+    setMmManualNotice(null);
+    setWatchInput('');
+    setMmManualLabel('');
+    setShowWatchSwitcher(false);
+    onConnectWatchOnly(clean, resolvedLabel);
+  };
+
+  const handlePasteWatchAddress = async () => {
+    const clip = await readDataFromClipboard();
+    if (!clip.text) {
+      setMmManualNotice({
+        text: 'Clipboard access blocked here — tap inside the address box and press Paste (⌘V / Ctrl+V).',
+        isError: true
+      });
+      return;
+    }
+    const clean = normalizeWalletAddressInput(clip.text);
+    setWatchInput(clean || clip.text.trim());
+    setMmManualNotice(null);
+  };
+
+  const handlePasteTransferDest = async () => {
+    const clip = await readDataFromClipboard();
+    if (!clip.text) {
+      setTransferNotice({
+        text: 'Clipboard access blocked here — tap inside the destination box and press Paste (⌘V / Ctrl+V).',
+        isError: true
+      });
+      return;
+    }
+    const clean = normalizeWalletAddressInput(clip.text);
+    setTransferDestInput(clean || clip.text.trim());
+    setTransferNotice(null);
   };
 
   const handleRefreshSweepEstimate = async () => {
     if (!onEstimateSweep) return;
     setEstimatingSweep(true);
     try {
-      const est = await onEstimateSweep(transferDestInput);
+      const cleanDest = normalizeWalletAddressInput(transferDestInput);
+      const est = await onEstimateSweep(cleanDest);
       setSweepEstimate(est);
       if (transferUseMax) {
         if (est.maxSendableWei > 0n) {
@@ -497,7 +660,7 @@ export default function ConnectWalletModal({
       }
     } catch (err) {
       setTransferNotice({
-        text: err instanceof Error ? err.message : 'Unable to estimate gas fee.',
+        text: formatWalletError(err, 'Unable to estimate gas fee.'),
         isError: true
       });
     } finally {
@@ -510,7 +673,8 @@ export default function ConnectWalletModal({
     if (!onEstimateSweep) return;
     setEstimatingSweep(true);
     try {
-      const est = await onEstimateSweep(transferDestInput);
+      const cleanDest = normalizeWalletAddressInput(transferDestInput);
+      const est = await onEstimateSweep(cleanDest);
       setSweepEstimate(est);
       if (est.maxSendableWei > 0n) {
         setTransferUseMax(true);
@@ -527,7 +691,7 @@ export default function ConnectWalletModal({
       }
     } catch (err) {
       setTransferNotice({
-        text: err instanceof Error ? err.message : 'Failed to calculate max sweep amount.',
+        text: formatWalletError(err, 'Failed to calculate max sweep amount.'),
         isError: true
       });
     } finally {
@@ -538,11 +702,12 @@ export default function ConnectWalletModal({
   const handleExecuteNativeTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onSendNativeTransfer) return;
+    const cleanDest = normalizeWalletAddressInput(transferDestInput);
     setTransferNotice(null);
     setSendingNative(true);
     try {
       const res = await onSendNativeTransfer({
-        to: transferDestInput,
+        to: cleanDest,
         amountStr: transferAmountInput,
         useMaxSweep: transferUseMax
       });
@@ -554,7 +719,7 @@ export default function ConnectWalletModal({
       setRecentTransfers((prev) => [
         {
           id: `tx-${Date.now()}`,
-          summary: `${res.amountFormatted} ${res.symbol} → ${shortenWalletAddress(transferDestInput.trim(), 5, 4)}`,
+          summary: `${res.amountFormatted} ${res.symbol} → ${shortenWalletAddress(cleanDest, 5, 4)}`,
           txHash: res.txHash,
           explorerTxUrl: res.explorerTxUrl,
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -565,7 +730,7 @@ export default function ConnectWalletModal({
       setTransferUseMax(false);
     } catch (err) {
       setTransferNotice({
-        text: err instanceof Error ? err.message : 'Transfer canceled or rejected by wallet.',
+        text: formatWalletError(err, 'Transfer canceled or rejected by wallet.'),
         isError: true
       });
     } finally {
@@ -578,7 +743,7 @@ export default function ConnectWalletModal({
     presetMeta?: { symbol?: string; decimals?: number }
   ) => {
     if (!onFetchTokenInfo) return;
-    const targetAddr = (addrOverride ?? tokenAddrInput).trim();
+    const targetAddr = normalizeWalletAddressInput(addrOverride ?? tokenAddrInput);
     if (addrOverride !== undefined) {
       setTokenAddrInput(addrOverride);
     }
@@ -591,7 +756,7 @@ export default function ConnectWalletModal({
     } catch (err) {
       setTokenInfo(null);
       setTransferNotice({
-        text: err instanceof Error ? err.message : 'Failed to read ERC-20 token balance.',
+        text: formatWalletError(err, 'Failed to read ERC-20 token balance.'),
         isError: true
       });
     } finally {
@@ -601,11 +766,12 @@ export default function ConnectWalletModal({
 
   const handleSweepToken = async () => {
     if (!onSendTokenTransfer || !tokenInfo) return;
+    const cleanDest = normalizeWalletAddressInput(transferDestInput);
     setTransferNotice(null);
     setSendingToken(true);
     try {
       const res = await onSendTokenTransfer({
-        to: transferDestInput,
+        to: cleanDest,
         tokenAddress: tokenInfo.address,
         amountRaw: tokenInfo.balanceRaw,
         symbol: tokenInfo.symbol,
@@ -619,21 +785,22 @@ export default function ConnectWalletModal({
       setRecentTransfers((prev) => [
         {
           id: `tok-${Date.now()}`,
-          summary: `${tokenInfo.balanceFormatted} ${tokenInfo.symbol} → ${shortenWalletAddress(transferDestInput.trim(), 5, 4)}`,
+          summary: `${tokenInfo.balanceFormatted} ${tokenInfo.symbol} → ${shortenWalletAddress(cleanDest, 5, 4)}`,
           txHash: res.txHash,
           explorerTxUrl: res.explorerTxUrl,
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         },
         ...prev.slice(0, 4)
       ]);
-      // Refresh token balance after send
+      // Refresh both ERC-20 token balance and native gas balance after send
       void handleCheckToken(tokenInfo.address, {
         symbol: tokenInfo.symbol,
         decimals: tokenInfo.decimals
       });
+      onRefreshBalance();
     } catch (err) {
       setTransferNotice({
-        text: err instanceof Error ? err.message : 'Token transfer canceled or rejected.',
+        text: formatWalletError(err, 'Token transfer canceled or rejected.'),
         isError: true
       });
     } finally {
@@ -901,21 +1068,47 @@ export default function ConnectWalletModal({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {connectedWallet.isWatchOnly && metaMaskProvider && (
+                          <button
+                            type="button"
+                            id="wallet-upgrade-metamask-btn"
+                            onClick={() => onConnectProvider(metaMaskProvider)}
+                            disabled={Boolean(connectingProviderId)}
+                            className="px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                            title="Connect live MetaMask extension to unlock transaction signing"
+                          >
+                            <Wallet size={12} />
+                            <span>
+                              {connectingProviderId === metaMaskProvider.id
+                                ? 'Check MetaMask…'
+                                : 'Upgrade to Live MetaMask'}
+                            </span>
+                          </button>
+                        )}
                         {connectedWallet.ecosystem === 'evm' &&
                           !connectedWallet.isWatchOnly &&
                           onRequestMetaMaskAccounts && (
                             <button
                               type="button"
                               id="wallet-select-accounts-btn"
-                              onClick={() => void onRequestMetaMaskAccounts()}
-                              className="px-2.5 py-1 rounded-lg bg-orange-950/70 hover:bg-orange-900/80 text-orange-200 border border-orange-700/60 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
-                              title="Pick or add additional MetaMask accounts"
+                              onClick={() => void handleRequestAccountsClick()}
+                              disabled={requestingAccounts}
+                              className="px-2.5 py-1 rounded-lg bg-orange-950/70 hover:bg-orange-900/80 disabled:opacity-60 text-orange-200 border border-orange-700/60 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                              title="Add or switch authorized MetaMask accounts"
                             >
                               <Users size={12} />
-                              <span>Accounts</span>
+                              <span>{requestingAccounts ? 'Opening MetaMask…' : 'Switch / Add Account'}</span>
                             </button>
                           )}
+                        <button
+                          type="button"
+                          id="wallet-toggle-switcher-btn"
+                          onClick={() => setShowWatchSwitcher((prev) => !prev)}
+                          className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                        >
+                          {showWatchSwitcher ? 'Hide Switcher' : 'Link Another'}
+                        </button>
                         <button
                           type="button"
                           id="wallet-disconnect-btn"
@@ -923,10 +1116,60 @@ export default function ConnectWalletModal({
                           className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-rose-950 text-neutral-300 hover:text-rose-200 border border-neutral-700 hover:border-rose-700/70 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                         >
                           <LogOut size={12} />
-                          <span>Disconnect</span>
+                          <span>{connectedWallet.isWatchOnly ? 'Unlink' : 'Disconnect'}</span>
                         </button>
                       </div>
                     </div>
+
+                    {connectedWallet.isWatchOnly && !metaMaskProvider && (
+                      <div className="rounded-lg bg-orange-950/30 border border-orange-700/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-orange-200">
+                          {inIframe
+                            ? 'Read-only preview inside frame — open in a standalone tab or MetaMask Mobile to sign transactions.'
+                            : 'Read-only Watch mode — connect a browser wallet extension or use MetaMask Mobile to sign.'}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {inIframe && typeof window !== 'undefined' && (
+                            <>
+                              <a
+                                href={window.location.href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1"
+                              >
+                                <ExternalLink size={11} />
+                                <span>Open in New Tab</span>
+                              </a>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await copyDataToClipboard(window.location.href, 'App URL');
+                                  setCopiedAppUrl(true);
+                                  setTimeout(() => setCopiedAppUrl(false), 1800);
+                                }}
+                                className="px-2 py-1 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {copiedAppUrl ? (
+                                  <Check size={11} className="text-emerald-400" />
+                                ) : (
+                                  <Copy size={11} />
+                                )}
+                                <span>{copiedAppUrl ? 'Copied' : 'Copy URL'}</span>
+                              </button>
+                            </>
+                          )}
+                          <a
+                            href={metaMaskDeepLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2.5 py-1 rounded bg-orange-600 hover:bg-orange-500 text-white font-semibold inline-flex items-center gap-1"
+                          >
+                            <Smartphone size={11} />
+                            <span>MetaMask Mobile</span>
+                          </a>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Multi-Account Switcher if MetaMask exposed >1 account */}
                     {connectedWallet.accounts && connectedWallet.accounts.length > 1 && onSelectAccount && (
@@ -1227,10 +1470,94 @@ export default function ConnectWalletModal({
                       <span>Use {shortenWalletAddress(connectedWallet.address)} in Workflows</span>
                     </button>
                   </div>
+
+                  {showWatchSwitcher && (
+                    <form
+                      onSubmit={handleWatchOnlySubmit}
+                      className="rounded-xl bg-neutral-950 border border-emerald-700/40 p-4 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-neutral-100">
+                          Switch or Link Another Address
+                        </span>
+                        {watchValidation && (
+                          <span
+                            className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                              watchValidation.valid
+                                ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60'
+                                : 'bg-rose-950/70 text-rose-300 border-rose-700/60'
+                            }`}
+                          >
+                            {watchValidation.valid
+                              ? `✓ ${watchValidation.networkLabel}`
+                              : 'Invalid address'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <div className="sm:col-span-7 flex">
+                          <input
+                            type="text"
+                            value={watchInput}
+                            onChange={(e) => setWatchInput(e.target.value)}
+                            placeholder="0x..., bc1q..., or Solana address"
+                            spellCheck={false}
+                            className="flex-1 min-w-0 bg-neutral-900 border border-neutral-800 focus:border-emerald-500 rounded-l-lg px-3 py-1.5 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handlePasteWatchAddress()}
+                            className="px-2.5 py-1.5 rounded-r-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-l-0 border-neutral-800 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+                            title="Paste wallet address from clipboard"
+                          >
+                            <Clipboard size={11} />
+                            <span>Paste</span>
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={mmManualLabel}
+                          onChange={(e) => setMmManualLabel(e.target.value)}
+                          placeholder="Label (optional)"
+                          className="sm:col-span-3 bg-neutral-900 border border-neutral-800 focus:border-emerald-500 rounded-lg px-2.5 py-1.5 text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!watchInput.trim() || Boolean(watchValidation && !watchValidation.valid)}
+                          className="sm:col-span-2 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                        >
+                          Switch
+                        </button>
+                      </div>
+                      {watchValidation && !watchValidation.valid && (
+                        <div className="text-[11px] text-rose-300 leading-snug">
+                          {watchValidation.reason}
+                        </div>
+                      )}
+                      {savedTargets.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <span className="text-[10px] text-neutral-500">Saved:</span>
+                          {savedTargets.map((target) => (
+                            <button
+                              key={target.id}
+                              type="button"
+                              onClick={() => {
+                                setShowWatchSwitcher(false);
+                                onConnectWatchOnly(target.address, target.label);
+                              }}
+                              className="px-2 py-0.5 rounded bg-neutral-900 hover:bg-emerald-950/60 text-neutral-200 hover:text-emerald-200 border border-neutral-800 hover:border-emerald-700/60 text-[10px] font-mono cursor-pointer"
+                            >
+                              {target.label} ({shortenWalletAddress(target.address, 4, 4)})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </form>
+                  )}
                 </div>
               ) : (
                 <>
-                  {/* MetaMask Spotlight Card */}
+                  {/* Option 1: Live MetaMask / Browser Extension Connect */}
                   <div
                     id="metamask-spotlight-card"
                     className="rounded-xl bg-gradient-to-br from-orange-950/50 via-neutral-950 to-neutral-950 border border-orange-600/40 p-4 space-y-3"
@@ -1243,23 +1570,25 @@ export default function ConnectWalletModal({
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <h3 className="text-xs font-bold text-neutral-100">
-                              MetaMask Wallet Setup &amp; Quick Connect
+                              {metaMaskProvider ? 'Connect MetaMask Extension' : '1. Connect Live MetaMask'}
                             </h3>
                             {metaMaskProvider && (
                               <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/60">
-                                Detected
+                                Ready
                               </span>
                             )}
                           </div>
                           <p className="text-[11px] text-neutral-400">
                             {metaMaskProvider
-                              ? 'One-click MetaMask connection for signing, network switching, and full asset transfers.'
-                              : 'Connect MetaMask extension, launch MetaMask Mobile, or save a MetaMask 0x destination address.'}
+                              ? 'Sign messages, switch chains, and authorize transfers from MetaMask.'
+                              : inIframe
+                              ? 'Browser extensions cannot inject inside embedded preview frames — open in a new tab or use MetaMask Mobile.'
+                              : 'Open MetaMask Mobile or install the browser extension to sign transactions.'}
                           </p>
                         </div>
                       </div>
 
-                      {metaMaskProvider ? (
+                      {metaMaskProvider && (
                         <button
                           type="button"
                           id="metamask-quick-connect-btn"
@@ -1270,73 +1599,60 @@ export default function ConnectWalletModal({
                           <Wallet size={13} />
                           <span>
                             {connectingProviderId === metaMaskProvider.id
-                              ? 'Authorizing…'
+                              ? 'Check MetaMask Popup…'
                               : 'Connect MetaMask'}
                           </span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          id="metamask-toggle-manual-btn"
-                          onClick={() => setShowMetaMaskManualAdd((v) => !v)}
-                          className="px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Plus size={13} />
-                          <span>Add MetaMask Address</span>
                         </button>
                       )}
                     </div>
 
+                    {connectingProviderId && (
+                      <div className="rounded-lg bg-amber-950/50 border border-amber-700/50 px-3 py-2 text-[11px] text-amber-200">
+                        Waiting for wallet approval — if no popup appeared, click the wallet extension icon in your browser toolbar.
+                      </div>
+                    )}
+
                     {!metaMaskProvider && (
-                      <div className="space-y-2 pt-0.5">
-                        {inIframe && (
-                          <div className="rounded-lg bg-neutral-900/90 border border-orange-700/40 px-3 py-2 text-[11px] text-neutral-300">
-                            Embedded preview frames restrict browser extension injection. Open in a
-                            standalone tab for MetaMask extension popups, or link any{' '}
-                            <code className="text-orange-300 font-mono">0x...</code> address below
-                            to populate <code className="text-emerald-300 font-mono">$WALLET</code>{' '}
-                            and query live balances.
-                          </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {inIframe && typeof window !== 'undefined' && (
+                          <>
+                            <a
+                              href={window.location.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1.5 shadow-sm"
+                            >
+                              <ExternalLink size={12} />
+                              <span>Open in New Tab (Live MetaMask)</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await copyDataToClipboard(window.location.href, 'App URL');
+                                setCopiedAppUrl(true);
+                                setTimeout(() => setCopiedAppUrl(false), 1800);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              {copiedAppUrl ? (
+                                <Check size={12} className="text-emerald-400" />
+                              ) : (
+                                <Copy size={12} />
+                              )}
+                              <span>{copiedAppUrl ? 'URL Copied' : 'Copy URL'}</span>
+                            </button>
+                          </>
                         )}
-                        <div className="flex flex-wrap items-center gap-2">
-                          {inIframe && typeof window !== 'undefined' && (
-                            <>
-                              <a
-                                href={window.location.href}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-emerald-300 border border-emerald-700/50 text-[11px] font-semibold inline-flex items-center gap-1.5"
-                              >
-                                <ExternalLink size={12} />
-                                <span>Open in New Tab</span>
-                              </a>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await copyDataToClipboard(window.location.href, 'App URL');
-                                  setCopiedAppUrl(true);
-                                  setTimeout(() => setCopiedAppUrl(false), 1800);
-                                }}
-                                className="px-2.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                {copiedAppUrl ? (
-                                  <Check size={12} className="text-emerald-400" />
-                                ) : (
-                                  <Copy size={12} />
-                                )}
-                                <span>{copiedAppUrl ? 'URL Copied' : 'Copy URL'}</span>
-                              </button>
-                            </>
-                          )}
-                          <a
-                            href={metaMaskDeepLink}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-2.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-orange-300 border border-orange-700/50 text-[11px] font-semibold inline-flex items-center gap-1.5"
-                          >
-                            <Smartphone size={12} />
-                            <span>MetaMask Mobile</span>
-                          </a>
+                        <a
+                          href={metaMaskDeepLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 py-1.5 rounded-lg bg-orange-600/90 hover:bg-orange-500 text-white text-[11px] font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Smartphone size={12} />
+                          <span>MetaMask Mobile</span>
+                        </a>
+                        {!inIframe && (
                           <a
                             href="https://metamask.io/download/"
                             target="_blank"
@@ -1346,100 +1662,138 @@ export default function ConnectWalletModal({
                             <Download size={12} />
                             <span>Install MetaMask</span>
                           </a>
-                        </div>
-                      </div>
-                    )}
-
-                    {(showMetaMaskManualAdd || !metaMaskProvider || metaMaskProvider) && (
-                      <div className="pt-2 border-t border-orange-900/40 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-semibold text-neutral-300">
-                            {metaMaskProvider
-                              ? 'Save a MetaMask Destination Wallet (for Transfers)'
-                              : 'Link MetaMask 0x Address (Watch Balance & Export $WALLET)'}
-                          </span>
-                          {metaMaskProvider && !showMetaMaskManualAdd && (
-                            <button
-                              type="button"
-                              onClick={() => setShowMetaMaskManualAdd(true)}
-                              className="text-[11px] text-orange-300 hover:text-orange-200 underline cursor-pointer"
-                            >
-                              + Add 0x Address
-                            </button>
-                          )}
-                        </div>
-
-                        {(showMetaMaskManualAdd || !metaMaskProvider) && (
-                          <div className="space-y-2">
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                              <input
-                                id="metamask-quick-label-input"
-                                type="text"
-                                value={mmManualLabel}
-                                onChange={(e) => setMmManualLabel(e.target.value)}
-                                placeholder="Label (e.g. MetaMask Vault)"
-                                className="bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-lg px-2.5 py-1.5 text-xs text-neutral-100 outline-none"
-                              />
-                              <input
-                                id="metamask-quick-add-input"
-                                type="text"
-                                value={mmManualAddress}
-                                onChange={(e) => setMmManualAddress(e.target.value)}
-                                placeholder="Paste MetaMask 0x... address"
-                                spellCheck={false}
-                                className="sm:col-span-2 bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-lg px-2.5 py-1.5 font-mono text-xs text-neutral-100 outline-none"
-                              />
-                            </div>
-                            <div className="flex flex-wrap items-center justify-end gap-2">
-                              <button
-                                type="button"
-                                id="metamask-quick-save-btn"
-                                disabled={!mmManualAddress.trim()}
-                                onClick={() =>
-                                  handleSaveMetaMaskTarget(mmManualAddress, mmManualLabel, false)
-                                }
-                                className="px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 text-orange-200 border border-orange-700/50 text-[11px] font-semibold cursor-pointer"
-                              >
-                                Save Destination
-                              </button>
-                              <button
-                                type="button"
-                                id="metamask-quick-watch-btn"
-                                disabled={!mmManualAddress.trim()}
-                                onClick={() =>
-                                  handleSaveMetaMaskTarget(mmManualAddress, mmManualLabel, true)
-                                }
-                                className="px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white text-[11px] font-semibold cursor-pointer"
-                              >
-                                Save &amp; Watch Balance
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {mmManualNotice && (
-                          <div
-                            className={`rounded-lg px-2.5 py-1.5 text-[11px] border ${
-                              mmManualNotice.isError
-                                ? 'bg-rose-950/60 border-rose-700/60 text-rose-200'
-                                : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-200'
-                            }`}
-                          >
-                            {mmManualNotice.text}
-                          </div>
                         )}
                       </div>
                     )}
                   </div>
+
+                  {/* Option 2: Unified Paste & Link Public Address (Works Everywhere) */}
+                  <form
+                    onSubmit={handleWatchOnlySubmit}
+                    className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-neutral-100">
+                          {metaMaskProvider
+                            ? 'Or Link Any Public Address (Watch-Only / Destination)'
+                            : '2. Quick-Link Any Wallet Address (Works Immediately)'}
+                        </h3>
+                        <p className="text-[11px] text-neutral-400">
+                          Paste any EVM/MetaMask (<code className="font-mono text-neutral-300">0x...</code>), Bitcoin, or Solana address to inspect live balances and set <code className="font-mono text-emerald-300">$WALLET</code>.
+                        </p>
+                      </div>
+                      {watchValidation && (
+                        <span
+                          className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                            watchValidation.valid
+                              ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60'
+                              : 'bg-rose-950/70 text-rose-300 border-rose-700/60'
+                          }`}
+                        >
+                          {watchValidation.valid
+                            ? `✓ ${watchValidation.networkLabel}`
+                            : 'Invalid address'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <div className="sm:col-span-7 flex">
+                        <input
+                          id="wallet-watch-address-input"
+                          type="text"
+                          value={watchInput}
+                          onChange={(e) => setWatchInput(e.target.value)}
+                          placeholder="0x..., bc1q..., or Solana address"
+                          spellCheck={false}
+                          className="flex-1 min-w-0 bg-neutral-900 border border-neutral-800 focus:border-emerald-500 rounded-l-lg px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+                        />
+                        <button
+                          type="button"
+                          id="wallet-watch-paste-btn"
+                          onClick={() => void handlePasteWatchAddress()}
+                          className="px-2.5 py-2 rounded-r-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-l-0 border-neutral-800 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+                          title="Paste address from clipboard"
+                        >
+                          <Clipboard size={12} />
+                          <span>Paste</span>
+                        </button>
+                      </div>
+                      <input
+                        id="metamask-quick-label-input"
+                        type="text"
+                        value={mmManualLabel}
+                        onChange={(e) => setMmManualLabel(e.target.value)}
+                        placeholder="Label (optional)"
+                        className="sm:col-span-3 bg-neutral-900 border border-neutral-800 focus:border-emerald-500 rounded-lg px-2.5 py-2 text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+                      />
+                      <button
+                        type="submit"
+                        id="wallet-watch-connect-btn"
+                        disabled={!watchInput.trim() || Boolean(watchValidation && !watchValidation.valid)}
+                        className="sm:col-span-2 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        Link
+                      </button>
+                    </div>
+
+                    {watchValidation && !watchValidation.valid && (
+                      <div className="text-[11px] text-rose-300 leading-snug">
+                        {watchValidation.reason}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 text-[11px] text-neutral-400 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={saveWatchToBook}
+                          onChange={(e) => setSaveWatchToBook(e.target.checked)}
+                          className="rounded border-neutral-700 bg-neutral-900 text-emerald-500"
+                        />
+                        <span>Save to Saved Wallets for quick transfers</span>
+                      </label>
+
+                      {watchValidation?.valid && watchValidation.network === 'ethereum' && (
+                        <button
+                          type="button"
+                          id="metamask-quick-save-btn"
+                          onClick={() =>
+                            handleSaveMetaMaskTarget(
+                              watchInput,
+                              mmManualLabel || 'MetaMask Destination',
+                              false
+                            )
+                          }
+                          className="text-[11px] text-orange-300 hover:text-orange-200 underline cursor-pointer"
+                        >
+                          Save as transfer destination only
+                        </button>
+                      )}
+                    </div>
+
+                    {mmManualNotice && (
+                      <div
+                        className={`rounded-lg px-2.5 py-1.5 text-[11px] border ${
+                          mmManualNotice.isError
+                            ? 'bg-rose-950/60 border-rose-700/60 text-rose-200'
+                            : 'bg-emerald-950/60 border-emerald-700/60 text-emerald-200'
+                        }`}
+                      >
+                        {mmManualNotice.text}
+                      </div>
+                    )}
+                  </form>
 
                   {/* Saved Wallet & MetaMask Address Book */}
                   {savedTargets.length > 0 && (
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
                         <h3 className="text-xs font-semibold text-neutral-200">
-                          Saved Wallets &amp; Transfer Targets ({savedTargets.length})
+                          Saved Wallets ({savedTargets.length})
                         </h3>
-                        <span className="text-[10px] text-neutral-500">Stored locally</span>
+                        <span className="text-[10px] text-neutral-500">One-click link</span>
                       </div>
                       <div className="space-y-1.5">
                         {savedTargets.map((target) => (
@@ -1467,9 +1821,9 @@ export default function ConnectWalletModal({
                               <button
                                 type="button"
                                 onClick={() => onConnectWatchOnly(target.address, target.label)}
-                                className="px-2 py-1 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[10px] font-semibold cursor-pointer"
+                                className="px-2.5 py-1 rounded bg-emerald-950/70 hover:bg-emerald-700 text-emerald-200 hover:text-white border border-emerald-700/60 text-[10px] font-semibold cursor-pointer"
                               >
-                                Watch
+                                Link Account
                               </button>
                               <button
                                 type="button"
@@ -1496,155 +1850,88 @@ export default function ConnectWalletModal({
                     </div>
                   )}
 
-                  {/* Injected Browser Wallet Providers */}
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
+                  {/* Other Injected Browser Wallet Extensions */}
+                  {discoveredProviders.filter((p) => !isMetaMaskProvider(p)).length > 0 && (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
                         <h3 className="text-xs font-semibold text-neutral-200">
-                          Detected Browser Extensions
+                          Other Detected Browser Wallets
                         </h3>
-                        <p className="text-[11px] text-neutral-400">
-                          Connect directly without exposing private keys or seed phrases.
-                        </p>
+                        <button
+                          type="button"
+                          id="wallet-rescan-providers-btn"
+                          onClick={onRefreshDiscovery}
+                          disabled={discovering}
+                          className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <RefreshCw size={11} className={discovering ? 'animate-spin' : ''} />
+                          <span>Rescan</span>
+                        </button>
                       </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {discoveredProviders
+                          .filter((p) => !isMetaMaskProvider(p))
+                          .map((provider) => {
+                            const isConnecting = connectingProviderId === provider.id;
+                            return (
+                              <button
+                                key={provider.id}
+                                type="button"
+                                onClick={() => onConnectProvider(provider)}
+                                disabled={Boolean(connectingProviderId)}
+                                className="p-3 rounded-xl bg-neutral-950 hover:bg-neutral-800/80 border border-neutral-800 hover:border-emerald-600/60 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer disabled:opacity-60"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  {provider.icon ? (
+                                    <img
+                                      src={provider.icon}
+                                      alt=""
+                                      className="w-6 h-6 rounded shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-6 h-6 rounded bg-neutral-900 border border-neutral-700 flex items-center justify-center text-emerald-400 shrink-0">
+                                      <Wallet size={13} />
+                                    </div>
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-semibold text-neutral-100 truncate">
+                                      {provider.name}
+                                    </div>
+                                    <div className="text-[10px] text-emerald-400">
+                                      {isConnecting ? 'Check wallet popup…' : provider.ecosystem.toUpperCase()}
+                                    </div>
+                                  </div>
+                                </div>
+                                <span className="text-[11px] font-semibold text-emerald-300 shrink-0">
+                                  Connect
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+
+                  {discoveredProviders.length === 0 && (
+                    <div className="flex items-center justify-between text-[11px] text-neutral-500 px-1">
+                      <span>Installed a wallet extension? Click Rescan to detect it.</span>
                       <button
                         type="button"
-                        id="wallet-rescan-providers-btn"
+                        id="wallet-rescan-empty-btn"
                         onClick={onRefreshDiscovery}
                         disabled={discovering}
-                        className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 border border-neutral-800 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <RefreshCw size={11} className={discovering ? 'animate-spin' : ''} />
                         <span>Rescan</span>
                       </button>
                     </div>
-
-                    {discoveredProviders.length > 0 ? (
-                      <div className="space-y-2">
-                        {[
-                          { title: 'Ethereum & EVM', items: evmProviders },
-                          { title: 'Solana', items: solanaProviders },
-                          { title: 'Bitcoin', items: bitcoinProviders }
-                        ]
-                          .filter((g) => g.items.length > 0)
-                          .map((group) => (
-                            <div key={group.title} className="space-y-1.5">
-                              <div className="text-[11px] font-medium text-neutral-400">
-                                {group.title}
-                              </div>
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                {group.items.map((provider) => {
-                                  const isConnecting = connectingProviderId === provider.id;
-                                  const isMm = isMetaMaskProvider(provider);
-                                  return (
-                                    <button
-                                      key={provider.id}
-                                      type="button"
-                                      onClick={() => onConnectProvider(provider)}
-                                      disabled={Boolean(connectingProviderId)}
-                                      className={`p-3 rounded-xl bg-neutral-950 hover:bg-neutral-800/80 border flex items-center justify-between gap-2 text-left transition-colors cursor-pointer disabled:opacity-60 ${
-                                        isMm
-                                          ? 'border-orange-600/60 hover:border-orange-400'
-                                          : 'border-neutral-800 hover:border-emerald-600/60'
-                                      }`}
-                                    >
-                                      <div className="flex items-center gap-2.5 min-w-0">
-                                        {provider.icon ? (
-                                          <img
-                                            src={provider.icon}
-                                            alt=""
-                                            className="w-6 h-6 rounded shrink-0"
-                                          />
-                                        ) : (
-                                          <div className="w-6 h-6 rounded bg-neutral-900 border border-neutral-700 flex items-center justify-center text-emerald-400 shrink-0">
-                                            <Wallet size={13} />
-                                          </div>
-                                        )}
-                                        <div className="min-w-0">
-                                          <div className="text-xs font-semibold text-neutral-100 truncate">
-                                            {provider.name}
-                                          </div>
-                                          <div className="text-[10px] text-emerald-400">
-                                            {isConnecting ? 'Authorizing…' : 'Detected'}
-                                          </div>
-                                        </div>
-                                      </div>
-                                      <span className="text-[11px] font-semibold text-emerald-300 shrink-0">
-                                        Connect
-                                      </span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          ))}
-                      </div>
-                    ) : (
-                      <div
-                        id="wallet-no-extensions-notice"
-                        className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-2 text-xs"
-                      >
-                        <div className="font-semibold text-neutral-200">
-                          No injected browser wallet extensions detected
-                        </div>
-                        <p className="text-[11px] text-neutral-400 leading-relaxed">
-                          {inIframe
-                            ? 'You are viewing inside an embedded preview iframe where browser extensions (MetaMask, Rabby, Phantom, UniSat) are sandboxed. Use "Open in New Tab" or "Open in MetaMask Mobile" above, or paste a public address below.'
-                            : 'Install MetaMask / Rabby (EVM), Phantom (Solana), or UniSat / Leather (Bitcoin) and click Rescan, or inspect any real public address below.'}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Watch-Only / Live On-Chain Address Connection */}
-                  <form
-                    onSubmit={handleWatchOnlySubmit}
-                    className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-2.5"
-                  >
-                    <div>
-                      <h3 className="text-xs font-semibold text-neutral-200">
-                        Connect Watch-Only Public Address (Live Balance)
-                      </h3>
-                      <p className="text-[11px] text-neutral-400">
-                        Paste any public BTC, ETH/MetaMask (0x...), or SOL address to inspect live on-chain balance.
-                      </p>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        id="wallet-watch-address-input"
-                        type="text"
-                        value={watchInput}
-                        onChange={(e) => setWatchInput(e.target.value)}
-                        placeholder="bc1q..., 1..., 0x..., or Solana Base58 address"
-                        spellCheck={false}
-                        className="flex-1 bg-neutral-900 border border-neutral-800 focus:border-emerald-500 rounded-lg px-3 py-1.5 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
-                      />
-                      <button
-                        type="submit"
-                        id="wallet-watch-connect-btn"
-                        disabled={!watchInput.trim()}
-                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Connect Address
-                      </button>
-                    </div>
-
-                    <label className="flex items-center gap-2 text-[11px] text-neutral-400 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={saveWatchToBook}
-                        onChange={(e) => setSaveWatchToBook(e.target.checked)}
-                        className="rounded border-neutral-700 bg-neutral-900 text-emerald-500"
-                      />
-                      <span>Save address to Saved Wallets book for transfers</span>
-                    </label>
-                  </form>
+                  )}
                 </>
               )}
             </>
           ) : modalTab === 'transfer' ? (
-            /* Transfer Everything Over Panel */
+            /* Transfer Everything Over Panel — Guided 3-Step Flow + All-in-One Toggle */
             <div id="wallet-transfer-panel" className="space-y-4">
               {transferNotice && (
                 <div
@@ -1686,618 +1973,1091 @@ export default function ConnectWalletModal({
                 </div>
               )}
 
-              {/* Migration Best-Practice Banner */}
-              <div className="rounded-xl bg-orange-950/35 border border-orange-700/40 px-3.5 py-2.5 text-[11px] text-orange-100 flex items-start gap-2">
-                <ArrowRight size={14} className="text-orange-400 shrink-0 mt-0.5" />
-                <span>
-                  <strong>Clean Sweep Order:</strong> Send <strong>ERC-20 tokens first</strong>{' '}
-                  (USDC, USDT, WETH) while native gas remains, then click{' '}
-                  <strong>Transfer Everything (Max)</strong> last to sweep your remaining ETH/POL/BNB
-                  with an automatic 20% gas buffer.
-                </span>
+              {/* Interactive Stepper Bar + Guided/All View Toggle */}
+              <div className="rounded-xl bg-neutral-950 border border-neutral-800 p-2.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                  <span className="text-[11px] font-semibold text-neutral-300">
+                    MetaMask Transfer Guide
+                  </span>
+                  <button
+                    type="button"
+                    id="transfer-view-mode-toggle"
+                    onClick={() =>
+                      setTransferViewMode((prev) => (prev === 'guided' ? 'all' : 'guided'))
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 text-[10px] font-semibold cursor-pointer transition-colors"
+                  >
+                    {transferViewMode === 'guided' ? 'Show All Steps' : 'Switch to Guided Steps'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    {
+                      step: 1 as const,
+                      title: '1. Source Wallet',
+                      subtitle: connectedWallet
+                        ? `${connectedWallet.chainLabel}`
+                        : 'Connect & Network',
+                      complete: isStep1Complete
+                    },
+                    {
+                      step: 2 as const,
+                      title: '2. Destination',
+                      subtitle: isStep2Complete
+                        ? shortenWalletAddress(transferDestInput.trim(), 4, 4)
+                        : 'MetaMask 0x...',
+                      complete: isStep2Complete
+                    },
+                    {
+                      step: 3 as const,
+                      title: '3. Send Funds',
+                      subtitle:
+                        transferAssetTab === 'tokens'
+                          ? 'ERC-20 Tokens'
+                          : `${connectedWallet?.nativeSymbol || 'ETH'} Sweep`,
+                      complete: isStep3Complete
+                    }
+                  ].map((item) => {
+                    const isCurrent =
+                      transferViewMode === 'guided' && transferStep === item.step;
+                    return (
+                      <button
+                        key={item.step}
+                        type="button"
+                        id={`transfer-step-tab-${item.step}`}
+                        onClick={() => {
+                          setTransferViewMode('guided');
+                          setTransferStep(item.step);
+                        }}
+                        className={`text-left px-2.5 py-2 rounded-lg border transition-colors cursor-pointer ${
+                          isCurrent
+                            ? 'bg-orange-950/50 border-orange-500/80 text-white'
+                            : item.complete
+                            ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-200 hover:bg-emerald-950/50'
+                            : 'bg-neutral-900/70 border-neutral-800 text-neutral-400 hover:text-neutral-200 hover:border-neutral-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-bold truncate">{item.title}</span>
+                          {item.complete && (
+                            <CheckCircle2 size={12} className="text-emerald-400 shrink-0" />
+                          )}
+                        </div>
+                        <div className="text-[10px] font-mono truncate opacity-80 mt-0.5">
+                          {item.subtitle}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
-              {/* Source Wallet Bar */}
-              <div className="rounded-xl bg-neutral-950 border border-neutral-800 p-3.5 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-[10px] uppercase tracking-wider text-neutral-500 font-semibold">
-                      Source Wallet (Sending From)
+              {/* STEP 1: Source Wallet & Network */}
+              {(transferViewMode === 'all' || transferStep === 1) && (
+                <div
+                  id="transfer-step-panel-1"
+                  className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-neutral-500 font-semibold">
+                        Step 1 · Source Wallet (Sending From)
+                      </div>
+                      {connectedWallet ? (
+                        <div className="text-xs font-semibold text-neutral-100 flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span>{connectedWallet.providerName}</span>
+                          <span className="text-neutral-600">·</span>
+                          <span className="font-mono text-emerald-300">
+                            {shortenWalletAddress(connectedWallet.address, 6, 4)}
+                          </span>
+                          <span className="text-neutral-600">·</span>
+                          <span className="text-neutral-300">{connectedWallet.chainLabel}</span>
+                        </div>
+                      ) : (
+                        <div className="text-xs text-amber-300 mt-0.5">
+                          Connect your source wallet to load balances and sign transfers.
+                        </div>
+                      )}
                     </div>
+
                     {connectedWallet ? (
-                      <div className="text-xs font-semibold text-neutral-100 flex flex-wrap items-center gap-1.5 mt-0.5">
-                        <span>{connectedWallet.providerName}</span>
-                        <span className="text-neutral-600">·</span>
-                        <span className="font-mono text-emerald-300">
-                          {shortenWalletAddress(connectedWallet.address, 6, 4)}
-                        </span>
-                        <span className="text-neutral-600">·</span>
-                        <span className="text-neutral-300">{connectedWallet.chainLabel}</span>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        {connectedWallet.ecosystem === 'evm' &&
+                          !connectedWallet.isWatchOnly &&
+                          onRequestMetaMaskAccounts && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRequestAccountsClick()}
+                              disabled={requestingAccounts}
+                              className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              {requestingAccounts ? 'Opening…' : 'Switch Account'}
+                            </button>
+                          )}
+                        <div className="text-right">
+                          <div className="text-[10px] text-neutral-500">Available Balance</div>
+                          <div className="font-mono text-sm font-bold text-emerald-300 tabular-nums">
+                            {connectedWallet.balanceFormatted !== null
+                              ? `${connectedWallet.balanceFormatted} ${connectedWallet.nativeSymbol}`
+                              : '—'}
+                          </div>
+                        </div>
+                      </div>
+                    ) : evmProviders.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {evmProviders.map((prov) => (
+                          <button
+                            key={prov.id}
+                            type="button"
+                            onClick={() => onConnectProvider(prov)}
+                            disabled={Boolean(connectingProviderId)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap ${
+                              isMetaMaskProvider(prov)
+                                ? 'bg-orange-600 hover:bg-orange-500 text-white'
+                                : 'bg-emerald-700 hover:bg-emerald-600 text-white'
+                            }`}
+                          >
+                            {connectingProviderId === prov.id
+                              ? 'Check Popup…'
+                              : `Connect ${prov.name}`}
+                          </button>
+                        ))}
                       </div>
                     ) : (
-                      <div className="text-xs text-amber-300 mt-0.5">
-                        No source wallet connected yet.
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {inIframe && typeof window !== 'undefined' && (
+                          <>
+                            <a
+                              href={window.location.href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                            >
+                              <ExternalLink size={11} />
+                              <span>Open in New Tab (MetaMask)</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await copyDataToClipboard(window.location.href, 'App URL');
+                                setCopiedAppUrl(true);
+                                setTimeout(() => setCopiedAppUrl(false), 1800);
+                              }}
+                              className="px-2 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              {copiedAppUrl ? (
+                                <Check size={11} className="text-emerald-400" />
+                              ) : (
+                                <Copy size={11} />
+                              )}
+                              <span>{copiedAppUrl ? 'Copied' : 'Copy URL'}</span>
+                            </button>
+                          </>
+                        )}
+                        <a
+                          href={metaMaskDeepLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                        >
+                          <Smartphone size={11} />
+                          <span>MetaMask Mobile</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => setModalTab('connect')}
+                          className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Link Address
+                        </button>
                       </div>
                     )}
                   </div>
 
-                  {connectedWallet ? (
-                    <div className="text-right">
-                      <div className="text-[10px] text-neutral-500">Available Balance</div>
-                      <div className="font-mono text-sm font-bold text-emerald-300 tabular-nums">
-                        {connectedWallet.balanceFormatted !== null
-                          ? `${connectedWallet.balanceFormatted} ${connectedWallet.nativeSymbol}`
-                          : '—'}
-                      </div>
-                    </div>
-                  ) : evmProviders.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {evmProviders.map((prov) => (
-                        <button
-                          key={prov.id}
-                          type="button"
-                          onClick={() => onConnectProvider(prov)}
-                          disabled={Boolean(connectingProviderId)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap ${
-                            isMetaMaskProvider(prov)
-                              ? 'bg-orange-600 hover:bg-orange-500 text-white'
-                              : 'bg-emerald-700 hover:bg-emerald-600 text-white'
-                          }`}
-                        >
-                          {connectingProviderId === prov.id
-                            ? 'Authorizing…'
-                            : `Connect ${prov.name}`}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {inIframe && typeof window !== 'undefined' && (
-                        <a
-                          href={window.location.href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-2.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-emerald-300 border border-emerald-700/50 text-[11px] font-semibold inline-flex items-center gap-1"
-                        >
-                          <ExternalLink size={11} />
-                          <span>New Tab (MetaMask)</span>
-                        </a>
-                      )}
-                      <a
-                        href={metaMaskDeepLink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-semibold inline-flex items-center gap-1"
-                      >
-                        <Smartphone size={11} />
-                        <span>MetaMask Mobile</span>
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => setModalTab('connect')}
-                        className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 text-[11px] font-semibold cursor-pointer"
-                      >
-                        All Wallets
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {/* Inline EVM Network Switcher right inside Transfer Funds (Live + Watch-Only) */}
-                {connectedWallet?.ecosystem === 'evm' && (
-                  <div className="space-y-1.5 pt-1 border-t border-neutral-800/70">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="text-[10px] text-neutral-500 mr-1">Network:</span>
-                      {Object.values(EVM_SUPPORTED_CHAINS).map((chain) => {
-                        const active =
-                          connectedWallet.chainId?.toLowerCase() === chain.chainId.toLowerCase();
-                        const chainEntry = connectedWallet.chainBalances?.find(
-                          (b) => b.chainId.toLowerCase() === chain.chainId.toLowerCase()
-                        );
-                        let hasFunds = false;
-                        if (chainEntry) {
-                          try {
-                            hasFunds = BigInt(chainEntry.balanceWeiStr) > 0n;
-                          } catch {}
-                        }
+                  {/* Quick inline account switcher or saved address linker inside Step 1 */}
+                  {connectedWallet?.accounts && connectedWallet.accounts.length > 1 && onSelectAccount && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <span className="text-[10px] text-neutral-500">Account:</span>
+                      {connectedWallet.accounts.map((acct, idx) => {
+                        const active = acct.toLowerCase() === connectedWallet.address.toLowerCase();
                         return (
                           <button
-                            key={chain.chainId}
+                            key={acct}
                             type="button"
-                            onClick={() => onSwitchEvmChain(chain.chainId)}
-                            className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer transition-colors flex items-center gap-1 ${
+                            onClick={() => onSelectAccount(acct)}
+                            className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
                               active
-                                ? 'bg-emerald-600 text-white border-emerald-500'
-                                : hasFunds
-                                ? 'bg-emerald-950/60 text-emerald-200 hover:text-white border-emerald-700/60'
+                                ? 'bg-emerald-600/25 text-emerald-200 border-emerald-500/70'
                                 : 'bg-neutral-900 text-neutral-400 hover:text-white border-neutral-800'
                             }`}
                           >
-                            <span>{chain.name}</span>
-                            {hasFunds && chainEntry && (
-                              <span className="font-mono text-[9px] text-emerald-300">
-                                {chainEntry.balanceFormatted}
-                              </span>
-                            )}
+                            #{idx + 1} {shortenWalletAddress(acct, 4, 4)}
                           </button>
                         );
                       })}
                     </div>
+                  )}
 
-                    {sweepEstimate &&
-                      sweepEstimate.balanceWei === 0n &&
-                      connectedWallet.chainBalances?.some((b) => {
-                        try {
-                          return (
-                            b.chainId.toLowerCase() !==
-                              (connectedWallet.chainId || '0x1').toLowerCase() &&
-                            BigInt(b.balanceWeiStr) > 0n
+                  {!connectedWallet && savedTargets.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-neutral-800/70">
+                      <span className="text-[10px] text-neutral-500">Saved Accounts (Watch):</span>
+                      {savedTargets.map((target) => (
+                        <button
+                          key={target.id}
+                          type="button"
+                          onClick={() => onConnectWatchOnly(target.address, target.label)}
+                          className="px-2 py-0.5 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[10px] font-mono cursor-pointer"
+                        >
+                          {target.label} ({shortenWalletAddress(target.address, 4, 4)})
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Inline EVM Network Switcher right inside Transfer Funds (Live + Watch-Only) */}
+                  {connectedWallet?.ecosystem === 'evm' && (
+                    <div className="space-y-1.5 pt-2 border-t border-neutral-800/70">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] text-neutral-500 mr-1">Network:</span>
+                        {Object.values(EVM_SUPPORTED_CHAINS).map((chain) => {
+                          const active =
+                            connectedWallet.chainId?.toLowerCase() === chain.chainId.toLowerCase();
+                          const chainEntry = connectedWallet.chainBalances?.find(
+                            (b) => b.chainId.toLowerCase() === chain.chainId.toLowerCase()
                           );
-                        } catch {
-                          return false;
-                        }
-                      }) && (
-                        <div className="text-[11px] text-emerald-300 flex flex-wrap items-center gap-1.5">
-                          <span>0 on {connectedWallet.chainLabel} — switch to funded chain:</span>
-                          {connectedWallet.chainBalances
-                            .filter((b) => {
-                              try {
-                                return (
-                                  b.chainId.toLowerCase() !==
-                                    (connectedWallet.chainId || '0x1').toLowerCase() &&
-                                  BigInt(b.balanceWeiStr) > 0n
-                                );
-                              } catch {
-                                return false;
-                              }
-                            })
-                            .map((b) => (
-                              <button
-                                key={b.chainId}
-                                type="button"
-                                onClick={() => onSwitchEvmChain(b.chainId)}
-                                className="px-2 py-0.5 rounded bg-emerald-900/70 hover:bg-emerald-800 text-emerald-100 border border-emerald-600/60 font-mono text-[10px] font-semibold cursor-pointer"
-                              >
-                                {b.chainName} ({b.balanceFormatted} {b.symbol})
-                              </button>
-                            ))}
-                        </div>
-                      )}
-                  </div>
-                )}
+                          let hasFunds = false;
+                          if (chainEntry) {
+                            try {
+                              hasFunds = BigInt(chainEntry.balanceWeiStr) > 0n;
+                            } catch {}
+                          }
+                          return (
+                            <button
+                              key={chain.chainId}
+                              type="button"
+                              onClick={() => onSwitchEvmChain(chain.chainId)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer transition-colors flex items-center gap-1 ${
+                                active
+                                  ? 'bg-emerald-600 text-white border-emerald-500'
+                                  : hasFunds
+                                  ? 'bg-emerald-950/60 text-emerald-200 hover:text-white border-emerald-700/60'
+                                  : 'bg-neutral-900 text-neutral-400 hover:text-white border-neutral-800'
+                              }`}
+                            >
+                              <span>{chain.name}</span>
+                              {hasFunds && chainEntry && (
+                                <span className="font-mono text-[9px] text-emerald-300">
+                                  {chainEntry.balanceFormatted}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                {connectedWallet?.isWatchOnly && (
-                  <div className="rounded-lg bg-amber-950/40 border border-amber-700/50 px-3 py-2 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      Connected in <strong>Watch-Only</strong> mode. Connect your live MetaMask
-                      extension to authorize and broadcast transactions.
-                    </span>
-                    {metaMaskProvider ? (
+                      {sweepEstimate &&
+                        sweepEstimate.balanceWei === 0n &&
+                        connectedWallet.chainBalances?.some((b) => {
+                          try {
+                            return (
+                              b.chainId.toLowerCase() !==
+                                (connectedWallet.chainId || '0x1').toLowerCase() &&
+                              BigInt(b.balanceWeiStr) > 0n
+                            );
+                          } catch {
+                            return false;
+                          }
+                        }) && (
+                          <div className="text-[11px] text-emerald-300 flex flex-wrap items-center gap-1.5">
+                            <span>0 on {connectedWallet.chainLabel} — switch to funded chain:</span>
+                            {connectedWallet.chainBalances
+                              .filter((b) => {
+                                try {
+                                  return (
+                                    b.chainId.toLowerCase() !==
+                                      (connectedWallet.chainId || '0x1').toLowerCase() &&
+                                    BigInt(b.balanceWeiStr) > 0n
+                                  );
+                                } catch {
+                                  return false;
+                                }
+                              })
+                              .map((b) => (
+                                <button
+                                  key={b.chainId}
+                                  type="button"
+                                  onClick={() => onSwitchEvmChain(b.chainId)}
+                                  className="px-2 py-0.5 rounded bg-emerald-900/70 hover:bg-emerald-800 text-emerald-100 border border-emerald-600/60 font-mono text-[10px] font-semibold cursor-pointer"
+                                >
+                                  {b.chainName} ({b.balanceFormatted} {b.symbol})
+                                </button>
+                              ))}
+                          </div>
+                        )}
+                    </div>
+                  )}
+
+                  {connectedWallet?.isWatchOnly && (
+                    <div className="rounded-lg bg-amber-950/40 border border-amber-700/50 px-3 py-2 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Connected in <strong>Watch-Only</strong> mode.{' '}
+                        {metaMaskProvider
+                          ? 'Upgrade to your live MetaMask extension to sign & send.'
+                          : inIframe
+                          ? 'Open in a standalone browser tab or MetaMask Mobile to sign transfers.'
+                          : 'Connect a live MetaMask extension or use MetaMask Mobile to authorize transfers.'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {metaMaskProvider ? (
+                          <button
+                            type="button"
+                            onClick={() => onConnectProvider(metaMaskProvider)}
+                            className="px-2.5 py-1 rounded bg-orange-600 hover:bg-orange-500 text-white font-semibold cursor-pointer"
+                          >
+                            Switch to Live MetaMask
+                          </button>
+                        ) : (
+                          <>
+                            {inIframe && typeof window !== 'undefined' && (
+                              <>
+                                <a
+                                  href={window.location.href}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1"
+                                >
+                                  <ExternalLink size={11} />
+                                  <span>Open in New Tab</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await copyDataToClipboard(window.location.href, 'App URL');
+                                    setCopiedAppUrl(true);
+                                    setTimeout(() => setCopiedAppUrl(false), 1800);
+                                  }}
+                                  className="px-2 py-1 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  {copiedAppUrl ? (
+                                    <Check size={11} className="text-emerald-400" />
+                                  ) : (
+                                    <Copy size={11} />
+                                  )}
+                                  <span>{copiedAppUrl ? 'Copied' : 'Copy URL'}</span>
+                                </button>
+                              </>
+                            )}
+                            <a
+                              href={metaMaskDeepLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1 rounded bg-orange-600 hover:bg-orange-500 text-white font-semibold inline-flex items-center gap-1"
+                            >
+                              <Smartphone size={11} />
+                              <span>MetaMask Mobile</span>
+                            </a>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {connectedWallet?.ecosystem === 'bitcoin' && (
+                    <div className="rounded-lg bg-neutral-900 border border-neutral-800 p-3 space-y-2 text-[11px]">
+                      <div className="font-semibold text-amber-300">
+                        Bitcoin → MetaMask Transfer Note
+                      </div>
+                      <p className="text-neutral-300 leading-relaxed">
+                        Native Bitcoin (<span className="font-mono">bc1...</span> /{' '}
+                        <span className="font-mono">1...</span>) runs on the Bitcoin UTXO blockchain,
+                        not Ethereum (<span className="font-mono">0x...</span>). To move BTC into
+                        MetaMask, send BTC to a bridge/exchange to receive{' '}
+                        <span className="font-mono">WBTC</span> /{' '}
+                        <span className="font-mono">cbBTC</span> on your{' '}
+                        <span className="font-mono">0x...</span> address, or sweep to another BTC
+                        address via Electrum:
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-1.5">
+                        <input
+                          type="text"
+                          value={btcDestInput}
+                          onChange={(e) => setBtcDestInput(e.target.value)}
+                          placeholder="Target Bitcoin address (bc1q... or bridge deposit addr)"
+                          spellCheck={false}
+                          className="flex-1 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1 font-mono text-[11px] text-neutral-100 outline-none"
+                        />
+                        {onExecuteCommand && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onExecuteCommand(electrumSweepCmd);
+                              onClose();
+                            }}
+                            className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold whitespace-nowrap cursor-pointer"
+                          >
+                            Run Electrum Sweep
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {transferViewMode === 'guided' && (
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-800/80">
+                      <span className="text-[11px] text-neutral-400">
+                        {isStep1Complete
+                          ? 'Source wallet ready on ' + connectedWallet?.chainLabel
+                          : 'Connect a live EVM wallet or continue to enter your destination.'}
+                      </span>
                       <button
                         type="button"
-                        onClick={() => onConnectProvider(metaMaskProvider)}
-                        className="px-2.5 py-1 rounded bg-orange-600 hover:bg-orange-500 text-white font-semibold cursor-pointer"
+                        id="transfer-step1-next-btn"
+                        onClick={() => setTransferStep(2)}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                          isStep1Complete
+                            ? 'bg-orange-600 hover:bg-orange-500 text-white'
+                            : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700'
+                        }`}
                       >
-                        Switch to Live MetaMask
+                        <span>Next: Destination Address</span>
+                        <ArrowRight size={13} />
                       </button>
-                    ) : (
-                      <a
-                        href={metaMaskDeepLink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded bg-orange-600 hover:bg-orange-500 text-white font-semibold inline-flex items-center gap-1"
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* STEP 2: Destination MetaMask Address */}
+              {(transferViewMode === 'all' || transferStep === 2) && (
+                <div
+                  id="transfer-step-panel-2"
+                  className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="transfer-dest-address-input"
+                      className="text-xs font-semibold text-neutral-200"
+                    >
+                      Step 2 · Destination MetaMask Address (0x...)
+                    </label>
+                    {destValidation && (
+                      <span
+                        className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                          connectedWallet &&
+                          destValidation.valid &&
+                          normalizeWalletAddressInput(transferDestInput).toLowerCase() ===
+                            connectedWallet.address.toLowerCase()
+                            ? 'bg-amber-950/70 text-amber-300 border-amber-700/60'
+                            : destValidation.valid && destValidation.network === 'ethereum'
+                            ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60'
+                            : 'bg-rose-950/70 text-rose-300 border-rose-700/60'
+                        }`}
                       >
-                        <Smartphone size={11} />
-                        <span>Open MetaMask Mobile</span>
-                      </a>
+                        {connectedWallet &&
+                        destValidation.valid &&
+                        normalizeWalletAddressInput(transferDestInput).toLowerCase() ===
+                          connectedWallet.address.toLowerCase()
+                          ? 'Same as source wallet'
+                          : destValidation.valid && destValidation.network === 'ethereum'
+                          ? `✓ ${destValidation.format}`
+                          : destValidation.valid
+                          ? `Requires EVM 0x... (detected ${destValidation.networkLabel})`
+                          : 'Invalid address'}
+                      </span>
                     )}
                   </div>
-                )}
 
-                {connectedWallet?.ecosystem === 'bitcoin' && (
-                  <div className="rounded-lg bg-neutral-900 border border-neutral-800 p-3 space-y-2 text-[11px]">
-                    <div className="font-semibold text-amber-300">
-                      Bitcoin → MetaMask Transfer Note
-                    </div>
-                    <p className="text-neutral-300 leading-relaxed">
-                      Native Bitcoin (<span className="font-mono">bc1...</span> /{' '}
-                      <span className="font-mono">1...</span>) runs on the Bitcoin UTXO blockchain,
-                      not Ethereum (<span className="font-mono">0x...</span>). To move BTC into
-                      MetaMask, send BTC to a bridge/exchange to receive{' '}
-                      <span className="font-mono">WBTC</span> /{' '}
-                      <span className="font-mono">cbBTC</span> on your{' '}
-                      <span className="font-mono">0x...</span> address, or sweep to another BTC
-                      address via Electrum:
-                    </p>
-                    <div className="flex flex-col sm:flex-row gap-1.5">
+                  <p className="text-[11px] text-neutral-400">
+                    Paste your MetaMask <span className="font-mono text-neutral-300">0x...</span>{' '}
+                    address below or pick from your saved targets and authorized MetaMask accounts.
+                  </p>
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="flex-1 flex">
                       <input
+                        id="transfer-dest-address-input"
                         type="text"
-                        value={btcDestInput}
-                        onChange={(e) => setBtcDestInput(e.target.value)}
-                        placeholder="Target Bitcoin address (bc1q... or bridge deposit addr)"
+                        value={transferDestInput}
+                        onChange={(e) => setTransferDestInput(e.target.value)}
+                        placeholder="0x... target MetaMask wallet address"
                         spellCheck={false}
-                        className="flex-1 bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1 font-mono text-[11px] text-neutral-100 outline-none"
+                        className="flex-1 min-w-0 bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-l-lg px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
                       />
-                      {onExecuteCommand && (
+                      <button
+                        type="button"
+                        id="transfer-dest-paste-btn"
+                        onClick={() => void handlePasteTransferDest()}
+                        className="px-2.5 py-2 rounded-r-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-l-0 border-neutral-800 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
+                        title="Paste destination address from clipboard"
+                      >
+                        <Clipboard size={12} />
+                        <span>Paste</span>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!transferDestInput.trim()}
+                      onClick={() =>
+                        handleSaveMetaMaskTarget(transferDestInput, 'MetaMask Destination', false)
+                      }
+                      className="px-3 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 text-neutral-200 border border-neutral-700 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
+                    >
+                      <BookmarkPlus size={13} />
+                      <span>Save Target</span>
+                    </button>
+                  </div>
+
+                  {destValidation && (!destValidation.valid || destValidation.network !== 'ethereum') && (
+                    <div className="text-[11px] text-rose-300 leading-snug">
+                      {destValidation.valid
+                        ? `MetaMask uses Ethereum/EVM (0x...) addresses, not ${destValidation.networkLabel}.`
+                        : destValidation.reason}
+                    </div>
+                  )}
+
+                  {/* Quick Pickers: Other Authorized MetaMask Accounts + Saved Targets */}
+                  {(savedTargets.some((t) => t.ecosystem === 'evm') ||
+                    (connectedWallet?.accounts && connectedWallet.accounts.length > 1)) && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <span className="text-[10px] text-neutral-500">Quick Fill:</span>
+                      {connectedWallet?.accounts
+                        ?.map((acct, origIdx) => ({ acct, origIdx }))
+                        .filter(
+                          ({ acct }) => acct.toLowerCase() !== connectedWallet.address.toLowerCase()
+                        )
+                        .map(({ acct, origIdx }) => (
+                          <button
+                            key={acct}
+                            type="button"
+                            onClick={() => setTransferDestInput(acct)}
+                            className="px-2 py-0.5 rounded bg-orange-950/60 hover:bg-orange-900/70 text-orange-200 border border-orange-700/50 font-mono text-[10px] cursor-pointer"
+                          >
+                            MetaMask Acct #{origIdx + 1} ({shortenWalletAddress(acct, 4, 4)})
+                          </button>
+                        ))}
+                      {savedTargets
+                        .filter(
+                          (t) =>
+                            t.ecosystem === 'evm' &&
+                            (!connectedWallet ||
+                              t.address.toLowerCase() !== connectedWallet.address.toLowerCase())
+                        )
+                        .map((t) => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setTransferDestInput(t.address)}
+                            className="px-2 py-0.5 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[10px] cursor-pointer"
+                          >
+                            {t.label} ({shortenWalletAddress(t.address, 4, 4)})
+                          </button>
+                        ))}
+                    </div>
+                  )}
+
+                  {transferViewMode === 'guided' && (
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-800/80">
+                      <button
+                        type="button"
+                        id="transfer-step2-back-btn"
+                        onClick={() => setTransferStep(1)}
+                        className="px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 border border-neutral-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ArrowLeft size={13} />
+                        <span>Back: Source</span>
+                      </button>
+                      <button
+                        type="button"
+                        id="transfer-step2-next-btn"
+                        onClick={() => setTransferStep(3)}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                          isStep2Complete
+                            ? 'bg-orange-600 hover:bg-orange-500 text-white'
+                            : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700'
+                        }`}
+                      >
+                        <span>Next: Choose Asset &amp; Send</span>
+                        <ArrowRight size={13} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* STEP 3: Choose Asset (Native Coin or ERC-20 Tokens) & Send */}
+              {(transferViewMode === 'all' || transferStep === 3) && (
+                <div id="transfer-step-panel-3" className="space-y-3">
+                  {/* Compact Route Summary in Guided Mode */}
+                  {transferViewMode === 'guided' && (
+                    <div className="rounded-xl bg-neutral-950 border border-neutral-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="text-neutral-500">From:</span>
                         <button
                           type="button"
-                          onClick={() => {
-                            onExecuteCommand(electrumSweepCmd);
-                            onClose();
-                          }}
-                          className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold whitespace-nowrap cursor-pointer"
+                          onClick={() => setTransferStep(1)}
+                          className="font-mono text-emerald-300 hover:underline cursor-pointer"
                         >
-                          Run Electrum Sweep
+                          {connectedWallet
+                            ? `${shortenWalletAddress(connectedWallet.address, 5, 4)} (${connectedWallet.chainLabel})`
+                            : 'Connect Source'}
                         </button>
+                        <ArrowRight size={11} className="text-neutral-600 shrink-0" />
+                        <span className="text-neutral-500">To:</span>
+                        <button
+                          type="button"
+                          onClick={() => setTransferStep(2)}
+                          className="font-mono text-orange-300 hover:underline cursor-pointer"
+                        >
+                          {isStep2Complete && destValidation
+                            ? shortenWalletAddress(destValidation.address, 6, 4)
+                            : 'Set 0x... Destination'}
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setTransferStep(2)}
+                        className="text-[10px] text-neutral-400 hover:text-white underline cursor-pointer"
+                      >
+                        Edit Route
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Asset Switcher (Native Coin vs ERC-20 Tokens) in Guided Mode */}
+                  {transferViewMode === 'guided' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          id="transfer-asset-tab-native"
+                          onClick={() => setTransferAssetTab('native')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                            transferAssetTab === 'native'
+                              ? 'bg-orange-600 text-white'
+                              : 'bg-neutral-950 text-neutral-300 hover:text-white border border-neutral-800'
+                          }`}
+                        >
+                          Native {connectedWallet?.nativeSymbol || 'ETH'} Sweep
+                        </button>
+                        <button
+                          type="button"
+                          id="transfer-asset-tab-tokens"
+                          onClick={() => setTransferAssetTab('tokens')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            transferAssetTab === 'tokens'
+                              ? 'bg-amber-600 text-white'
+                              : 'bg-neutral-950 text-neutral-300 hover:text-white border border-neutral-800'
+                          }`}
+                        >
+                          <Coins size={12} />
+                          <span>ERC-20 Tokens</span>
+                          {detectedTokens.length > 0 && (
+                            <span className="text-[10px] font-mono px-1 rounded bg-black/25">
+                              {detectedTokens.length}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                      <span className="text-[10px] text-neutral-400">
+                        Tip: Sweep ERC-20 tokens before sweeping 100% native gas
+                      </span>
+                    </div>
+                  )}
+
+                  {/* ERC-20 Token Sweep */}
+                  {(transferViewMode === 'all' || transferAssetTab === 'tokens') && (
+                    <div className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-200">
+                          <Coins size={14} className="text-amber-400" />
+                          <span>Sweep ERC-20 Tokens First (Optional)</span>
+                        </div>
+                        <span className="text-[10px] text-neutral-500">
+                          {scanningTokens
+                            ? `Scanning ${getEvmChainMeta(connectedWallet?.chainId).name} tokens…`
+                            : getEvmChainMeta(connectedWallet?.chainId).name}
+                        </span>
+                      </div>
+
+                      {detectedTokens.length > 0 && (
+                        <div className="rounded-lg bg-amber-950/30 border border-amber-700/40 px-2.5 py-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="text-amber-200 font-semibold">Detected Tokens:</span>
+                          {detectedTokens.map((tok) => (
+                            <button
+                              key={tok.address}
+                              type="button"
+                              onClick={() => {
+                                setTokenAddrInput(tok.address);
+                                setTokenInfo(tok);
+                              }}
+                              className="px-2 py-0.5 rounded bg-amber-900/60 hover:bg-amber-800 text-amber-100 border border-amber-600/60 font-mono text-[10px] cursor-pointer"
+                            >
+                              {tok.balanceFormatted} {tok.symbol}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {chainTokenPresets.map((preset) => (
+                          <button
+                            key={preset.address}
+                            type="button"
+                            disabled={
+                              !connectedWallet || connectedWallet.ecosystem !== 'evm' || checkingToken
+                            }
+                            onClick={() =>
+                              void handleCheckToken(preset.address, {
+                                symbol: preset.symbol,
+                                decimals: preset.decimals
+                              })
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 disabled:opacity-40 text-neutral-200 border border-neutral-700 text-[11px] font-mono cursor-pointer"
+                          >
+                            {preset.symbol}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          id="transfer-token-contract-input"
+                          type="text"
+                          value={tokenAddrInput}
+                          onChange={(e) => setTokenAddrInput(e.target.value)}
+                          placeholder="Or paste custom ERC-20 contract address (0x...)"
+                          spellCheck={false}
+                          className="flex-1 bg-neutral-900 border border-neutral-800 focus:border-amber-500 rounded-lg px-3 py-1.5 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+                        />
+                        <button
+                          type="button"
+                          id="transfer-check-token-btn"
+                          disabled={
+                            checkingToken ||
+                            !tokenAddrInput.trim() ||
+                            !connectedWallet ||
+                            connectedWallet.ecosystem !== 'evm'
+                          }
+                          onClick={() => void handleCheckToken()}
+                          className="px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 text-neutral-100 border border-neutral-700 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {checkingToken ? 'Checking…' : 'Check Token'}
+                        </button>
+                      </div>
+
+                      {tokenInfo && (
+                        <div className="rounded-lg bg-neutral-900 border border-neutral-800 px-3 py-2.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-bold text-neutral-100">
+                                {tokenInfo.balanceFormatted} {tokenInfo.symbol}
+                              </div>
+                              <div className="font-mono text-[10px] text-neutral-500 truncate max-w-xs">
+                                {tokenInfo.address}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              id="transfer-sweep-token-btn"
+                              disabled={
+                                sendingToken ||
+                                tokenInfo.balanceRaw <= 0n ||
+                                !connectedWallet ||
+                                connectedWallet.isWatchOnly ||
+                                !destValidation?.valid ||
+                                destValidation?.network !== 'ethereum'
+                              }
+                              onClick={() => void handleSweepToken()}
+                              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                            >
+                              {sendingToken
+                                ? 'Confirm in MetaMask…'
+                                : `Sweep 100% ${tokenInfo.symbol}`}
+                            </button>
+                          </div>
+                          {(!connectedWallet || connectedWallet.isWatchOnly) && (
+                            <div className="text-[11px] text-amber-300/90 flex flex-wrap items-center gap-2 pt-1 border-t border-neutral-800/80">
+                              <span>
+                                Connect live MetaMask {inIframe ? 'in a standalone tab ' : ''}to sign this ERC-20 token sweep.
+                              </span>
+                              {inIframe && typeof window !== 'undefined' && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await copyDataToClipboard(window.location.href, 'App URL');
+                                    setCopiedAppUrl(true);
+                                    setTimeout(() => setCopiedAppUrl(false), 1800);
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 text-[10px] font-semibold cursor-pointer"
+                                >
+                                  {copiedAppUrl ? 'URL Copied' : 'Copy App URL'}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Step 1: MetaMask Destination Wallet */}
-              <div className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor="transfer-dest-address-input"
-                    className="text-xs font-semibold text-neutral-200"
-                  >
-                    1. Destination MetaMask Address (0x...)
-                  </label>
-                  {destValidation && (
-                    <span
-                      className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
-                        connectedWallet &&
-                        destValidation.valid &&
-                        transferDestInput.trim().toLowerCase() ===
-                          connectedWallet.address.toLowerCase()
-                          ? 'bg-amber-950/70 text-amber-300 border-amber-700/60'
-                          : destValidation.valid && destValidation.network === 'ethereum'
-                          ? 'bg-emerald-950/70 text-emerald-300 border-emerald-700/60'
-                          : 'bg-rose-950/70 text-rose-300 border-rose-700/60'
-                      }`}
-                    >
-                      {connectedWallet &&
-                      destValidation.valid &&
-                      transferDestInput.trim().toLowerCase() ===
-                        connectedWallet.address.toLowerCase()
-                        ? 'Same as source wallet'
-                        : destValidation.valid && destValidation.network === 'ethereum'
-                        ? `✓ ${destValidation.format}`
-                        : destValidation.valid
-                        ? `Requires EVM 0x... (detected ${destValidation.networkLabel})`
-                        : 'Invalid address'}
-                    </span>
                   )}
-                </div>
 
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    id="transfer-dest-address-input"
-                    type="text"
-                    value={transferDestInput}
-                    onChange={(e) => setTransferDestInput(e.target.value)}
-                    placeholder="0x... target MetaMask wallet address"
-                    spellCheck={false}
-                    className="flex-1 bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-lg px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={!transferDestInput.trim()}
-                    onClick={() =>
-                      handleSaveMetaMaskTarget(transferDestInput, 'MetaMask Destination', false)
-                    }
-                    className="px-3 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 text-neutral-200 border border-neutral-700 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
-                  >
-                    <BookmarkPlus size={13} />
-                    <span>Save Target</span>
-                  </button>
-                </div>
-
-                {/* Quick Pickers: Other Authorized MetaMask Accounts + Saved Targets */}
-                {(savedTargets.some((t) => t.ecosystem === 'evm') ||
-                  (connectedWallet?.accounts && connectedWallet.accounts.length > 1)) && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    <span className="text-[10px] text-neutral-500">Quick Fill:</span>
-                    {connectedWallet?.accounts
-                      ?.filter(
-                        (a) => a.toLowerCase() !== connectedWallet.address.toLowerCase()
-                      )
-                      .map((acct, i) => (
-                        <button
-                          key={acct}
-                          type="button"
-                          onClick={() => setTransferDestInput(acct)}
-                          className="px-2 py-0.5 rounded bg-orange-950/60 hover:bg-orange-900/70 text-orange-200 border border-orange-700/50 font-mono text-[10px] cursor-pointer"
-                        >
-                          MetaMask Acct #{i + 2} ({shortenWalletAddress(acct, 4, 4)})
-                        </button>
-                      ))}
-                    {savedTargets
-                      .filter(
-                        (t) =>
-                          t.ecosystem === 'evm' &&
-                          (!connectedWallet ||
-                            t.address.toLowerCase() !== connectedWallet.address.toLowerCase())
-                      )
-                      .map((t) => (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() => setTransferDestInput(t.address)}
-                          className="px-2 py-0.5 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[10px] cursor-pointer"
-                        >
-                          {t.label} ({shortenWalletAddress(t.address, 4, 4)})
-                        </button>
-                      ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Step 2: ERC-20 Token Sweep */}
-              <div className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-200">
-                    <Coins size={14} className="text-amber-400" />
-                    <span>2. Sweep ERC-20 Tokens First (Optional)</span>
-                  </div>
-                  <span className="text-[10px] text-neutral-500">
-                    {scanningTokens
-                      ? `Scanning ${getEvmChainMeta(connectedWallet?.chainId).name} tokens…`
-                      : getEvmChainMeta(connectedWallet?.chainId).name}
-                  </span>
-                </div>
-
-                {detectedTokens.length > 0 && (
-                  <div className="rounded-lg bg-amber-950/30 border border-amber-700/40 px-2.5 py-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="text-amber-200 font-semibold">Detected Tokens:</span>
-                    {detectedTokens.map((tok) => (
-                      <button
-                        key={tok.address}
-                        type="button"
-                        onClick={() => {
-                          setTokenAddrInput(tok.address);
-                          setTokenInfo(tok);
-                        }}
-                        className="px-2 py-0.5 rounded bg-amber-900/60 hover:bg-amber-800 text-amber-100 border border-amber-600/60 font-mono text-[10px] cursor-pointer"
-                      >
-                        {tok.balanceFormatted} {tok.symbol}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap gap-1.5">
-                  {chainTokenPresets.map((preset) => (
-                    <button
-                      key={preset.address}
-                      type="button"
-                      disabled={!connectedWallet || connectedWallet.ecosystem !== 'evm' || checkingToken}
-                      onClick={() =>
-                        void handleCheckToken(preset.address, {
-                          symbol: preset.symbol,
-                          decimals: preset.decimals
-                        })
-                      }
-                      className="px-2.5 py-1 rounded-lg bg-neutral-900 hover:bg-neutral-800 disabled:opacity-40 text-neutral-200 border border-neutral-700 text-[11px] font-mono cursor-pointer"
+                  {/* Sweep Native Coin (ETH / POL / BNB) */}
+                  {(transferViewMode === 'all' || transferAssetTab === 'native') && (
+                    <form
+                      onSubmit={handleExecuteNativeTransfer}
+                      className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-3"
                     >
-                      {preset.symbol}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    id="transfer-token-contract-input"
-                    type="text"
-                    value={tokenAddrInput}
-                    onChange={(e) => setTokenAddrInput(e.target.value)}
-                    placeholder="Or paste custom ERC-20 contract address (0x...)"
-                    spellCheck={false}
-                    className="flex-1 bg-neutral-900 border border-neutral-800 focus:border-amber-500 rounded-lg px-3 py-1.5 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
-                  />
-                  <button
-                    type="button"
-                    id="transfer-check-token-btn"
-                    disabled={
-                      checkingToken ||
-                      !tokenAddrInput.trim() ||
-                      !connectedWallet ||
-                      connectedWallet.ecosystem !== 'evm'
-                    }
-                    onClick={() => void handleCheckToken()}
-                    className="px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 disabled:opacity-40 text-neutral-100 border border-neutral-700 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {checkingToken ? 'Checking…' : 'Check Token'}
-                  </button>
-                </div>
-
-                {tokenInfo && (
-                  <div className="rounded-lg bg-neutral-900 border border-neutral-800 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-bold text-neutral-100">
-                        {tokenInfo.balanceFormatted} {tokenInfo.symbol}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-neutral-200">
+                          Transfer Native Balance (Max Sweep with Gas Buffer)
+                        </div>
+                        {connectedWallet?.ecosystem === 'evm' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRefreshSweepEstimate()}
+                            disabled={estimatingSweep}
+                            className="text-[11px] text-neutral-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <RefreshCw
+                              size={11}
+                              className={estimatingSweep ? 'animate-spin' : ''}
+                            />
+                            <span>Refresh Gas</span>
+                          </button>
+                        )}
                       </div>
-                      <div className="font-mono text-[10px] text-neutral-500 truncate max-w-xs">
-                        {tokenInfo.address}
+
+                      {sweepEstimate && (
+                        <div className="grid grid-cols-3 gap-2 rounded-lg bg-neutral-900/80 border border-neutral-800 px-3 py-2 text-[11px]">
+                          <div>
+                            <div className="text-[10px] text-neutral-500">Gas Price</div>
+                            <div className="font-mono text-neutral-200 tabular-nums">
+                              {sweepEstimate.gasPriceGwei} Gwei
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-neutral-500">Reserved Fee (+20%)</div>
+                            <div className="font-mono text-amber-300 tabular-nums">
+                              {sweepEstimate.estimatedFeeFormatted} {sweepEstimate.symbol}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-neutral-500">Max Sweepable</div>
+                            <div className="font-mono text-emerald-300 font-bold tabular-nums">
+                              {sweepEstimate.maxSendableFormatted} {sweepEstimate.symbol}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Quick Percentage & Max Sweep Controls */}
+                      {sweepEstimate && sweepEstimate.maxSendableWei > 0n && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] text-neutral-500">Quick Amount:</span>
+                          {[
+                            { label: '25%', num: 25n, den: 100n },
+                            { label: '50%', num: 50n, den: 100n },
+                            { label: '75%', num: 75n, den: 100n }
+                          ].map((pct) => (
+                            <button
+                              key={pct.label}
+                              type="button"
+                              onClick={() => {
+                                const partWei =
+                                  (sweepEstimate.maxSendableWei * pct.num) / pct.den;
+                                setTransferUseMax(false);
+                                setTransferAmountInput(formatBigIntUnits(partWei, 18, 6));
+                              }}
+                              className="px-2 py-0.5 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[10px] font-mono cursor-pointer"
+                            >
+                              {pct.label}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => void handleFillMaxSweep()}
+                            className="px-2 py-0.5 rounded bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/60 text-[10px] font-semibold cursor-pointer"
+                          >
+                            100% Max Sweep
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <div className="relative flex-1 flex">
+                          <input
+                            id="transfer-native-amount-input"
+                            type="text"
+                            value={transferAmountInput}
+                            onChange={(e) => {
+                              setTransferUseMax(false);
+                              setTransferAmountInput(e.target.value);
+                            }}
+                            placeholder={`Amount in ${connectedWallet?.nativeSymbol || 'ETH'} (or click Max)`}
+                            spellCheck={false}
+                            className="flex-1 bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-l-lg px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
+                          />
+                          <button
+                            type="button"
+                            id="transfer-fill-max-btn"
+                            disabled={
+                              estimatingSweep ||
+                              !connectedWallet ||
+                              connectedWallet.ecosystem !== 'evm'
+                            }
+                            onClick={() => void handleFillMaxSweep()}
+                            className={`px-3 py-2 rounded-r-lg border border-l-0 text-xs font-bold whitespace-nowrap cursor-pointer ${
+                              transferUseMax
+                                ? 'bg-emerald-600 text-white border-emerald-500'
+                                : 'bg-neutral-800 hover:bg-neutral-700 text-emerald-300 border-neutral-800'
+                            }`}
+                            title="Auto-calculate exact balance minus gas fee buffer"
+                          >
+                            Transfer Everything (Max)
+                          </button>
+                        </div>
+
+                        <button
+                          type="submit"
+                          id="transfer-send-native-btn"
+                          disabled={
+                            sendingNative ||
+                            !connectedWallet ||
+                            connectedWallet.isWatchOnly ||
+                            connectedWallet.ecosystem !== 'evm' ||
+                            !destValidation?.valid ||
+                            destValidation?.network !== 'ethereum' ||
+                            (!transferUseMax && !transferAmountInput.trim())
+                          }
+                          className="px-4 py-2 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
+                        >
+                          <Send size={13} />
+                          <span>
+                            {sendingNative
+                              ? 'Confirm in MetaMask…'
+                              : transferUseMax
+                              ? `Sweep All ${connectedWallet?.nativeSymbol || 'ETH'}`
+                              : `Send ${connectedWallet?.nativeSymbol || 'ETH'}`}
+                          </span>
+                        </button>
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      id="transfer-sweep-token-btn"
-                      disabled={
-                        sendingToken ||
-                        tokenInfo.balanceRaw <= 0n ||
-                        !connectedWallet ||
+
+                      {/* Clear actionable hint + MetaMask Mobile / New Tab fallback when live extension isn't active */}
+                      {(!connectedWallet ||
                         connectedWallet.isWatchOnly ||
+                        connectedWallet.ecosystem !== 'evm' ||
                         !destValidation?.valid ||
-                        destValidation?.network !== 'ethereum'
-                      }
-                      onClick={() => void handleSweepToken()}
-                      className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
-                    >
-                      {sendingToken
-                        ? 'Confirm in MetaMask…'
-                        : `Sweep 100% ${tokenInfo.symbol}`}
-                    </button>
-                  </div>
-                )}
-              </div>
+                        destValidation?.network !== 'ethereum' ||
+                        (!transferUseMax && !transferAmountInput.trim())) && (
+                        <div className="space-y-2">
+                          <div className="text-[11px] text-neutral-400">
+                            {!connectedWallet
+                              ? 'Next step: Connect a live MetaMask or EVM extension in Step 1 to sign transfers.'
+                              : connectedWallet.isWatchOnly
+                              ? 'Watch-Only mode cannot sign inside this tab — finish signing via MetaMask Mobile or open this app in a standalone browser tab.'
+                              : connectedWallet.ecosystem !== 'evm'
+                              ? 'Note: Native EVM transfers require an EVM wallet; use the Bitcoin/Electrum helper in Step 1 for BTC.'
+                              : !destValidation?.valid || destValidation?.network !== 'ethereum'
+                              ? 'Next step: Enter or select a valid 0x... destination wallet address in Step 2.'
+                              : 'Next step: Enter an amount or click Transfer Everything (Max).'}
+                          </div>
 
-              {/* Step 3: Sweep Native Coin (ETH / POL / BNB) */}
-              <form
-                onSubmit={handleExecuteNativeTransfer}
-                className="rounded-xl bg-neutral-950 border border-neutral-800 p-4 space-y-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-neutral-200">
-                    3. Transfer Native Balance (Max Sweep with Gas Buffer)
-                  </div>
-                  {connectedWallet?.ecosystem === 'evm' && (
-                    <button
-                      type="button"
-                      onClick={() => void handleRefreshSweepEstimate()}
-                      disabled={estimatingSweep}
-                      className="text-[11px] text-neutral-300 hover:text-white inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <RefreshCw size={11} className={estimatingSweep ? 'animate-spin' : ''} />
-                      <span>Refresh Gas</span>
-                    </button>
+                          {(!connectedWallet || connectedWallet.isWatchOnly) && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {metaMaskProvider && (
+                                <button
+                                  type="button"
+                                  onClick={() => onConnectProvider(metaMaskProvider)}
+                                  disabled={Boolean(connectingProviderId)}
+                                  className="px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Wallet size={12} />
+                                  <span>
+                                    {connectingProviderId === metaMaskProvider.id
+                                      ? 'Check MetaMask…'
+                                      : 'Connect Live MetaMask'}
+                                  </span>
+                                </button>
+                              )}
+                              {destValidation?.valid && destValidation.network === 'ethereum' && (
+                                <a
+                                  href={getMetaMaskSendDeepLink({
+                                    to: destValidation.address,
+                                    chainId: connectedWallet?.chainId,
+                                    valueWei: transferUseMax
+                                      ? sweepEstimate?.maxSendableWei
+                                      : parseDecimalUnitsToBigInt(transferAmountInput, 18) ?? undefined
+                                  })}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                                >
+                                  <Smartphone size={12} />
+                                  <span>Send in MetaMask Mobile</span>
+                                </a>
+                              )}
+                              {inIframe && typeof window !== 'undefined' && (
+                                <>
+                                  <a
+                                    href={window.location.href}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                                  >
+                                    <ExternalLink size={12} />
+                                    <span>Open in New Tab to Sign</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await copyDataToClipboard(window.location.href, 'App URL');
+                                      setCopiedAppUrl(true);
+                                      setTimeout(() => setCopiedAppUrl(false), 1800);
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    {copiedAppUrl ? (
+                                      <Check size={12} className="text-emerald-400" />
+                                    ) : (
+                                      <Copy size={12} />
+                                    )}
+                                    <span>{copiedAppUrl ? 'URL Copied' : 'Copy URL'}</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </form>
+                  )}
+
+                  {transferViewMode === 'guided' && (
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        id="transfer-step3-back-btn"
+                        onClick={() => setTransferStep(2)}
+                        className="px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-300 border border-neutral-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ArrowLeft size={13} />
+                        <span>Back: Destination</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTransferAssetTab((prev) => (prev === 'native' ? 'tokens' : 'native'))
+                        }
+                        className="text-[11px] text-neutral-400 hover:text-white underline cursor-pointer"
+                      >
+                        {transferAssetTab === 'native'
+                          ? 'Need to sweep ERC-20 tokens first?'
+                          : `Back to Native ${connectedWallet?.nativeSymbol || 'ETH'} Sweep`}
+                      </button>
+                    </div>
                   )}
                 </div>
-
-                {sweepEstimate && (
-                  <div className="grid grid-cols-3 gap-2 rounded-lg bg-neutral-900/80 border border-neutral-800 px-3 py-2 text-[11px]">
-                    <div>
-                      <div className="text-[10px] text-neutral-500">Gas Price</div>
-                      <div className="font-mono text-neutral-200 tabular-nums">
-                        {sweepEstimate.gasPriceGwei} Gwei
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-neutral-500">Reserved Fee (+20%)</div>
-                      <div className="font-mono text-amber-300 tabular-nums">
-                        {sweepEstimate.estimatedFeeFormatted} {sweepEstimate.symbol}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-neutral-500">Max Sweepable</div>
-                      <div className="font-mono text-emerald-300 font-bold tabular-nums">
-                        {sweepEstimate.maxSendableFormatted} {sweepEstimate.symbol}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Quick Percentage & Max Sweep Controls */}
-                {sweepEstimate && sweepEstimate.maxSendableWei > 0n && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[10px] text-neutral-500">Quick Amount:</span>
-                    {[
-                      { label: '25%', num: 25n, den: 100n },
-                      { label: '50%', num: 50n, den: 100n },
-                      { label: '75%', num: 75n, den: 100n }
-                    ].map((pct) => (
-                      <button
-                        key={pct.label}
-                        type="button"
-                        onClick={() => {
-                          const partWei = (sweepEstimate.maxSendableWei * pct.num) / pct.den;
-                          setTransferUseMax(false);
-                          setTransferAmountInput(formatBigIntUnits(partWei, 18, 6));
-                        }}
-                        className="px-2 py-0.5 rounded bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 text-[10px] font-mono cursor-pointer"
-                      >
-                        {pct.label}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => void handleFillMaxSweep()}
-                      className="px-2 py-0.5 rounded bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 border border-emerald-700/60 text-[10px] font-semibold cursor-pointer"
-                    >
-                      100% Max Sweep
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <div className="relative flex-1 flex">
-                    <input
-                      id="transfer-native-amount-input"
-                      type="text"
-                      value={transferAmountInput}
-                      onChange={(e) => {
-                        setTransferUseMax(false);
-                        setTransferAmountInput(e.target.value);
-                      }}
-                      placeholder={`Amount in ${connectedWallet?.nativeSymbol || 'ETH'} (or click Max)`}
-                      spellCheck={false}
-                      className="flex-1 bg-neutral-900 border border-neutral-800 focus:border-orange-500 rounded-l-lg px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 outline-none"
-                    />
-                    <button
-                      type="button"
-                      id="transfer-fill-max-btn"
-                      disabled={
-                        estimatingSweep || !connectedWallet || connectedWallet.ecosystem !== 'evm'
-                      }
-                      onClick={() => void handleFillMaxSweep()}
-                      className={`px-3 py-2 rounded-r-lg border border-l-0 text-xs font-bold whitespace-nowrap cursor-pointer ${
-                        transferUseMax
-                          ? 'bg-emerald-600 text-white border-emerald-500'
-                          : 'bg-neutral-800 hover:bg-neutral-700 text-emerald-300 border-neutral-800'
-                      }`}
-                      title="Auto-calculate exact balance minus gas fee buffer"
-                    >
-                      Transfer Everything (Max)
-                    </button>
-                  </div>
-
-                  <button
-                    type="submit"
-                    id="transfer-send-native-btn"
-                    disabled={
-                      sendingNative ||
-                      !connectedWallet ||
-                      connectedWallet.isWatchOnly ||
-                      connectedWallet.ecosystem !== 'evm' ||
-                      !destValidation?.valid ||
-                      destValidation?.network !== 'ethereum' ||
-                      (!transferUseMax && !transferAmountInput.trim())
-                    }
-                    className="px-4 py-2 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
-                  >
-                    <Send size={13} />
-                    <span>
-                      {sendingNative
-                        ? 'Confirm in MetaMask…'
-                        : transferUseMax
-                        ? `Sweep All ${connectedWallet?.nativeSymbol || 'ETH'}`
-                        : `Send ${connectedWallet?.nativeSymbol || 'ETH'}`}
-                    </span>
-                  </button>
-                </div>
-
-                {/* Clear actionable hint when send button is not ready yet */}
-                {(!connectedWallet ||
-                  connectedWallet.isWatchOnly ||
-                  connectedWallet.ecosystem !== 'evm' ||
-                  !destValidation?.valid ||
-                  destValidation?.network !== 'ethereum' ||
-                  (!transferUseMax && !transferAmountInput.trim())) && (
-                  <div className="text-[11px] text-neutral-400">
-                    {!connectedWallet
-                      ? 'Next step: Connect a live MetaMask or EVM extension above to sign transfers.'
-                      : connectedWallet.isWatchOnly
-                      ? 'Next step: Switch from Watch-Only to a live wallet extension to broadcast.'
-                      : connectedWallet.ecosystem !== 'evm'
-                      ? 'Note: Native EVM transfers require an EVM wallet; use the Bitcoin/Electrum helper above for BTC.'
-                      : !destValidation?.valid || destValidation?.network !== 'ethereum'
-                      ? 'Next step: Enter or select a valid 0x... destination wallet address in Step 1.'
-                      : 'Next step: Enter an amount or click Transfer Everything (Max).'}
-                  </div>
-                )}
-              </form>
+              )}
 
               {/* Session Transfer Receipts */}
               {recentTransfers.length > 0 && (

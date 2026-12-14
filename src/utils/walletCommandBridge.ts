@@ -11,8 +11,10 @@ import {
   fetchErc20TokenInfo,
   fetchLiveNativeBalance,
   formatBigIntUnits,
+  formatWalletError,
   getEvmChainMeta,
   isEmbeddedIframe,
+  normalizeWalletAddressInput,
   parseDecimalUnitsToBigInt,
   resolveEvmChainAlias,
   scanChainTokenBalances,
@@ -274,6 +276,13 @@ const LIVE_BITCOIN_CLI_SUBS = new Set([
 
 const LIVE_ELECTRUM_SUBS = new Set(['utxo', 'history', 'fee']);
 
+function looksLikeWalletAddress(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const clean = normalizeWalletAddressInput(raw);
+  if (!clean) return false;
+  return validateWalletAddress(clean).valid;
+}
+
 function isSingleAsyncWalletOrWeb3Command(
   cmd: string,
   shellEnv: Record<string, string>
@@ -285,7 +294,7 @@ function isSingleAsyncWalletOrWeb3Command(
 
   if (head === 'wallet' || head === 'metamask') {
     const sub = (tokens[1] || (head === 'metamask' ? 'status' : 'connect')).toLowerCase();
-    return ASYNC_WALLET_SUBCOMMANDS.has(sub);
+    return ASYNC_WALLET_SUBCOMMANDS.has(sub) || looksLikeWalletAddress(tokens[1]);
   }
 
   if (head === 'crypto' || head === 'cast') {
@@ -755,16 +764,23 @@ async function executeSingleAsyncWalletCommand(
     };
   }
 
-  if (sub === 'watch' || (sub === 'connect' && args[0] && !args[0].startsWith('-'))) {
-    const targetAddr = args[0];
+  const rawSub = tokens[1];
+  const isAddressShorthand =
+    Boolean(rawSub) &&
+    !ASYNC_WALLET_SUBCOMMANDS.has(rawSub.toLowerCase()) &&
+    looksLikeWalletAddress(rawSub);
+
+  if (isAddressShorthand || sub === 'watch' || (sub === 'connect' && args[0] && !args[0].startsWith('-'))) {
+    const targetRaw = isAddressShorthand ? rawSub : args[0];
+    const targetAddr = normalizeWalletAddressInput(targetRaw || '');
     if (!targetAddr) {
       return {
         handled: true,
         isError: true,
-        output: `Usage: wallet ${sub} <0x_or_btc_or_sol_address> [label]`
+        output: `Usage: wallet ${isAddressShorthand ? 'connect' : sub} <0x_or_btc_or_sol_address> [label]`
       };
     }
-    const labelArg = args.slice(1).join(' ').trim() || undefined;
+    const labelArg = (isAddressShorthand ? tokens.slice(2) : args.slice(1)).join(' ').trim() || undefined;
     if (ctx.onConnectWatchOnly) {
       try {
         const watched = await ctx.onConnectWatchOnly(targetAddr, labelArg);
@@ -772,7 +788,7 @@ async function executeSingleAsyncWalletCommand(
           return {
             handled: true,
             isError: true,
-            output: `wallet ${sub}: invalid address "${targetAddr}"`
+            output: `wallet ${isAddressShorthand ? 'connect' : sub}: invalid address "${targetRaw}"`
           };
         }
         return {
@@ -796,7 +812,7 @@ async function executeSingleAsyncWalletCommand(
         return {
           handled: true,
           isError: true,
-          output: `wallet ${sub}: ${err instanceof Error ? err.message : 'Invalid address.'}`
+          output: `wallet ${isAddressShorthand ? 'connect' : sub}: ${formatWalletError(err, 'Invalid address.')}`
         };
       }
     }
@@ -835,20 +851,21 @@ async function executeSingleAsyncWalletCommand(
       return {
         handled: true,
         isError: true,
-        output: `wallet connect: ${err instanceof Error ? err.message : 'Authorization declined.'}`
+        output: `wallet connect: ${formatWalletError(err, 'Authorization declined.')}`
       };
     }
   }
 
   if (sub === 'balance' || sub === 'bal') {
-    const explicitTarget = args[0] || (!ctx.connectedWallet ? ctx.shellEnv.WALLET : undefined);
+    const rawExplicit = args[0] || (!ctx.connectedWallet ? ctx.shellEnv.WALLET : undefined);
+    const explicitTarget = rawExplicit ? normalizeWalletAddressInput(rawExplicit) : undefined;
     if (explicitTarget) {
       const check = validateWalletAddress(explicitTarget);
       if (!check.valid) {
         return {
           handled: true,
           isError: true,
-          output: `wallet balance: invalid address "${explicitTarget}" (${check.reason})`
+          output: `wallet balance: invalid address "${rawExplicit}" (${check.reason})`
         };
       }
       const eco =
@@ -861,26 +878,34 @@ async function executeSingleAsyncWalletCommand(
         eco === 'evm' && ctx.connectedWallet?.ecosystem === 'evm'
           ? ctx.connectedWallet.chainId || '0x1'
           : ctx.shellEnv.WALLET_CHAIN_ID || '0x1';
-      const bal = await fetchLiveNativeBalance(eco, check.address, undefined, activeChainId);
-      if (bal.formatted === null) {
+      try {
+        const bal = await fetchLiveNativeBalance(eco, check.address, undefined, activeChainId);
+        if (bal.formatted === null) {
+          return {
+            handled: true,
+            isError: true,
+            output: `wallet balance (${check.networkLabel}): ${bal.error || 'RPC unavailable'}`
+          };
+        }
+        const sym =
+          eco === 'solana'
+            ? 'SOL'
+            : eco === 'bitcoin'
+            ? 'BTC'
+            : getEvmChainMeta(activeChainId).symbol;
+        return {
+          handled: true,
+          output: `[LIVE BALANCE] ${check.address}\nNetwork: ${
+            eco === 'evm' ? getEvmChainMeta(activeChainId).name : check.networkLabel
+          }\nBalance: ${bal.formatted} ${sym}`
+        };
+      } catch (err) {
         return {
           handled: true,
           isError: true,
-          output: `wallet balance (${check.networkLabel}): ${bal.error || 'RPC unavailable'}`
+          output: `wallet balance (${check.networkLabel}): ${formatWalletError(err, 'RPC unavailable')}`
         };
       }
-      const sym =
-        eco === 'solana'
-          ? 'SOL'
-          : eco === 'bitcoin'
-          ? 'BTC'
-          : getEvmChainMeta(activeChainId).symbol;
-      return {
-        handled: true,
-        output: `[LIVE BALANCE] ${check.address}\nNetwork: ${
-          eco === 'evm' ? getEvmChainMeta(activeChainId).name : check.networkLabel
-        }\nBalance: ${bal.formatted} ${sym}`
-      };
     }
 
     if (!ctx.connectedWallet) {
@@ -892,27 +917,35 @@ async function executeSingleAsyncWalletCommand(
       };
     }
 
-    const refreshed = await ctx.onRefreshWalletBalance();
-    const updatedWallet: ConnectedWalletState = {
-      ...ctx.connectedWallet,
-      balanceFormatted: refreshed ?? ctx.connectedWallet.balanceFormatted,
-      balanceLoading: false
-    };
-    return {
-      handled: true,
-      updatedWallet,
-      walletMutated: true,
-      newEnv: mergeWalletVarsIntoEnv(ctx.shellEnv, updatedWallet),
-      envMutated: true,
-      output: [
-        `[LIVE BALANCE] ${ctx.connectedWallet.providerName}`,
-        `Address : ${ctx.connectedWallet.address}`,
-        `Network : ${ctx.connectedWallet.chainLabel}`,
-        `Balance : ${
-          refreshed ?? ctx.connectedWallet.balanceFormatted ?? 'unavailable'
-        } ${ctx.connectedWallet.nativeSymbol}`
-      ].join('\n')
-    };
+    try {
+      const refreshed = await ctx.onRefreshWalletBalance();
+      const updatedWallet: ConnectedWalletState = {
+        ...ctx.connectedWallet,
+        balanceFormatted: refreshed ?? ctx.connectedWallet.balanceFormatted,
+        balanceLoading: false
+      };
+      return {
+        handled: true,
+        updatedWallet,
+        walletMutated: true,
+        newEnv: mergeWalletVarsIntoEnv(ctx.shellEnv, updatedWallet),
+        envMutated: true,
+        output: [
+          `[LIVE BALANCE] ${ctx.connectedWallet.providerName}`,
+          `Address : ${ctx.connectedWallet.address}`,
+          `Network : ${ctx.connectedWallet.chainLabel}`,
+          `Balance : ${
+            refreshed ?? ctx.connectedWallet.balanceFormatted ?? 'unavailable'
+          } ${ctx.connectedWallet.nativeSymbol}`
+        ].join('\n')
+      };
+    } catch (err) {
+      return {
+        handled: true,
+        isError: true,
+        output: `wallet balance: ${formatWalletError(err, 'Failed to refresh live balance.')}`
+      };
+    }
   }
 
   if (sub === 'accounts' || sub === 'account') {
@@ -1161,7 +1194,7 @@ async function executeSingleAsyncWalletCommand(
   }
 
   if (sub === 'send' || sub === 'transfer' || sub === 'sweep') {
-    const dest = args[0] || '';
+    const dest = normalizeWalletAddressInput(args[0] || '');
     const amountArg = (args[1] || '').trim();
 
     if (!dest) {
@@ -1213,23 +1246,31 @@ async function executeSingleAsyncWalletCommand(
       amountArg === '!';
 
     if (!amountArg) {
-      const est = await estimateNativeEvmTransferSweep(
-        ctx.connectedWallet.address,
-        check.address,
-        ctx.connectedWallet.chainId || '0x1'
-      );
-      return {
-        handled: true,
-        output: [
-          `Transfer Pre-Flight (${ctx.connectedWallet.chainLabel}):`,
-          `  From       : ${ctx.connectedWallet.address}`,
-          `  To         : ${check.address}`,
-          `  Balance    : ${est.balanceFormatted} ${est.symbol}`,
-          `  Est. Gas   : ~${est.estimatedFeeFormatted} ${est.symbol} (${est.gasPriceGwei} Gwei)`,
-          `  Max Sweep  : ${est.maxSendableFormatted} ${est.symbol}`,
-          `Run "wallet send ${check.address} max" or "wallet send ${check.address} 0.01" to execute in MetaMask.`
-        ].join('\n')
-      };
+      try {
+        const est = await estimateNativeEvmTransferSweep(
+          ctx.connectedWallet.address,
+          check.address,
+          ctx.connectedWallet.chainId || '0x1'
+        );
+        return {
+          handled: true,
+          output: [
+            `Transfer Pre-Flight (${ctx.connectedWallet.chainLabel}):`,
+            `  From       : ${ctx.connectedWallet.address}`,
+            `  To         : ${check.address}`,
+            `  Balance    : ${est.balanceFormatted} ${est.symbol}`,
+            `  Est. Gas   : ~${est.estimatedFeeFormatted} ${est.symbol} (${est.gasPriceGwei} Gwei)`,
+            `  Max Sweep  : ${est.maxSendableFormatted} ${est.symbol}`,
+            `Run "wallet send ${check.address} max" or "wallet send ${check.address} 0.01" to execute in MetaMask.`
+          ].join('\n')
+        };
+      } catch (err) {
+        return {
+          handled: true,
+          isError: true,
+          output: `wallet ${sub}: ${formatWalletError(err, 'Unable to estimate transfer gas.')}`
+        };
+      }
     }
 
     try {
@@ -1253,7 +1294,7 @@ async function executeSingleAsyncWalletCommand(
       return {
         handled: true,
         isError: true,
-        output: `wallet ${sub}: ${err instanceof Error ? err.message : 'Transaction rejected or failed.'}`
+        output: `wallet ${sub}: ${formatWalletError(err, 'Transaction rejected or failed.')}`
       };
     }
   }
@@ -1313,8 +1354,9 @@ async function executeSingleAsyncWalletCommand(
     const activeChain = ctx.connectedWallet?.chainId || ctx.shellEnv.WALLET_CHAIN_ID || '0x1';
     const meta = getEvmChainMeta(activeChain);
     try {
-      if (args[1] && /^0x[0-9a-fA-F]{40}$/.test(args[1])) {
-        const info = await fetchErc20TokenInfo(meta.chainId, args[1], targetOwner);
+      const tokenArg = normalizeWalletAddressInput(args[1] || '');
+      if (tokenArg && /^0x[0-9a-fA-F]{40}$/.test(tokenArg)) {
+        const info = await fetchErc20TokenInfo(meta.chainId, tokenArg, targetOwner);
         return {
           handled: true,
           output: [
@@ -1569,7 +1611,7 @@ function resolveEvmTargetAddress(
   explicit: string | undefined,
   ctx: WalletCliBridgeContext
 ): string | null {
-  const clean = (explicit || '').trim();
+  const clean = normalizeWalletAddressInput(explicit || '');
   if (clean) {
     return /^0x[0-9a-fA-F]{40}$/.test(clean) ? clean : null;
   }
@@ -1706,7 +1748,8 @@ async function executeCryptoResearchCommand(
   }
 
   if (sub === 'address' || sub === 'addr') {
-    const target = (rest[0] || ctx.connectedWallet?.address || ctx.shellEnv.WALLET || '').trim();
+    const rawTarget = rest[0] || ctx.connectedWallet?.address || ctx.shellEnv.WALLET || '';
+    const target = normalizeWalletAddressInput(rawTarget);
     if (!target) {
       return {
         handled: true,

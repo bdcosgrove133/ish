@@ -19,8 +19,10 @@ import {
 } from '../utils/walletValidator';
 import {
   ConnectedWalletState,
+  normalizeWalletAddressInput,
   shortenWalletAddress
 } from '../utils/walletConnector';
+import { BUNDLE_ALIASES } from '../utils/bundles';
 import { 
   ShieldAlert, 
   Key, 
@@ -231,9 +233,10 @@ export default function Workflows({
   };
 
   const handleValidateWalletInput = (addressOverride?: string) => {
-    const target = (addressOverride !== undefined ? addressOverride : walletInput).trim();
+    const rawTarget = (addressOverride !== undefined ? addressOverride : walletInput).trim();
+    const target = normalizeWalletAddressInput(rawTarget) || rawTarget;
     if (addressOverride !== undefined) {
-      setWalletInput(addressOverride);
+      setWalletInput(target);
     }
     const result = validateWalletAddress(target);
     setWalletCheckResult(result);
@@ -1103,12 +1106,12 @@ export default function Workflows({
               type="button"
               id="workflows-install-crypto-bundle-btn"
               onClick={() => {
-                const cryptoPkgs = ['openssl', 'gnupg', 'hashcat', 'john', 'python3', 'curl', 'jq'];
+                const cryptoPkgs = BUNDLE_ALIASES.crypto || ['foundry-cast', 'bitcoin-cli', 'electrum', 'openssl', 'gnupg', 'hashcat', 'john', 'python3', 'curl', 'jq'];
                 onExecuteCommand('apk add crypto');
                 setInstalledPackages(prev => Array.from(new Set([...prev, ...cryptoPkgs])));
               }}
               className="px-2.5 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 text-amber-200 border border-amber-700/60 text-[11px] font-mono font-bold flex items-center space-x-1.5 cursor-pointer transition-colors shrink-0"
-              title="Install all tools in the crypto bundle (openssl, gnupg, hashcat, john, python3, curl, jq)"
+              title={`Install all tools in the crypto bundle (${(BUNDLE_ALIASES.crypto || []).join(', ')})`}
             >
               <Download size={12} />
               <span>apk add crypto</span>

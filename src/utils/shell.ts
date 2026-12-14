@@ -113,6 +113,15 @@ export const INITIAL_PACKAGES: Package[] = [
     size: '420 KB'
   },
   {
+    name: 'netcat-openbsd',
+    version: '1.10-r11',
+    description: 'OpenBSD netcat TCP/IP stream utility with IPv6, zero-I/O probing & proxy relay',
+    installed: false,
+    category: 'cybersecurity',
+    commands: ['nc', 'netcat'],
+    size: '420 KB'
+  },
+  {
     name: 'wireshark-cli',
     version: '4.2.4-r0',
     description: 'Wireshark CLI network protocol analyzer (tshark, capinfos, dumpcap)',
@@ -315,10 +324,19 @@ export const INITIAL_PACKAGES: Package[] = [
   {
     name: 'openssh',
     version: '9.6_p1-r0',
-    description: 'OpenSSH remote terminal login client',
+    description: 'OpenSSH remote terminal login client and server suite',
     installed: false,
     category: 'sysadmin',
     commands: ['ssh'],
+    size: '4.6 MB'
+  },
+  {
+    name: 'openssh-client',
+    version: '9.6_p1-r0',
+    description: 'OpenSSH remote login client, scp secure copy, and sftp transfer',
+    installed: false,
+    category: 'sysadmin',
+    commands: ['ssh', 'scp', 'sftp'],
     size: '4.6 MB'
   },
 
@@ -542,25 +560,74 @@ function findUnquotedRedirection(cmd: string): {
   return { actualCmdStr: cmd, redirectFile: null, isAppend: false };
 }
 
+export function stripInlineComments(line: string): string {
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "'" && !inDoubleQuote) {
+      inSingleQuote = !inSingleQuote;
+    } else if (ch === '"' && !inSingleQuote) {
+      inDoubleQuote = !inDoubleQuote;
+    } else if (ch === '#' && !inSingleQuote && !inDoubleQuote) {
+      if (i === 0 || /\s/.test(line[i - 1])) {
+        return line.slice(0, i).trim();
+      }
+    }
+  }
+  return line.trim();
+}
+
+export function preprocessCommandString(cmdStr: string): string {
+  if (!cmdStr) return '';
+  // 1. Join backslash line continuations: \ followed by optional whitespace and newline
+  const joined = cmdStr.replace(/\\\r?\n\s*/g, ' ');
+
+  // 2. Process line by line, stripping comment lines (# ...) and inline comments
+  const rawLines = joined.split(/\r?\n/);
+  const activeLines: string[] = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#')) {
+      continue;
+    }
+    const stripped = stripInlineComments(rawLine);
+    if (stripped) {
+      activeLines.push(stripped);
+    }
+  }
+
+  if (activeLines.length === 0) {
+    return '';
+  }
+
+  return activeLines.join(' && ').trim();
+}
+
 export function parseAndExecuteCommand(
   cmdStr: string,
   cwd: string,
   fs: VFileSystem,
   installedPackages: string[],
   metrics?: LiveMetricsSnapshot,
-  internalOpts?: { skipSnippetExpansion?: boolean; env?: Record<string, string> }
+  internalOpts?: { skipSnippetExpansion?: boolean; env?: Record<string, string>; stdin?: string }
 ): CommandResult {
-  const trimmed = cmdStr.trim();
-  if (!trimmed) {
+  const sanitized = !internalOpts?.skipSnippetExpansion
+    ? preprocessCommandString(cmdStr)
+    : cmdStr.trim();
+
+  if (!sanitized) {
     return { output: '' };
   }
 
   let currentEnv: Record<string, string> = internalOpts?.env || DEFAULT_SHELL_ENV;
-  let effectiveCmd = trimmed;
+  let effectiveCmd = sanitized;
   let appliedSnippets: string[] | undefined;
 
   if (!internalOpts?.skipSnippetExpansion) {
-    const expansion = expandUserSnippetCommand(trimmed, fs, getConfiguredSnippetFiles());
+    const expansion = expandUserSnippetCommand(sanitized, fs, getConfiguredSnippetFiles());
     if (expansion.matchedNames.length > 0 && expansion.expanded) {
       effectiveCmd = expansion.expanded;
       appliedSnippets = expansion.matchedNames;
@@ -730,51 +797,36 @@ export function parseAndExecuteCommand(
     });
   }
 
-  // 2. Handle pipes: `cmd1 | cmd2`
+  // 2. Handle pipes: `cmd1 | cmd2 | ... | cmdN`
   const pipeParts = splitByOperator(effectiveCmd, '|');
   if (pipeParts.length > 1) {
-    const leftCmd = pipeParts[0];
-    const rightCmd = pipeParts[1];
-    const leftRes = parseAndExecuteCommand(leftCmd, cwd, fs, installedPackages, metrics, {
-      skipSnippetExpansion: true,
-      env: currentEnv
+    let currentInput: string | undefined = internalOpts?.stdin;
+    let currentFs = fs;
+    let currentCwd = cwd;
+    let currentEnvRef = currentEnv;
+
+    for (let i = 0; i < pipeParts.length; i++) {
+      const part = pipeParts[i].trim();
+      const stepRes = parseAndExecuteCommand(part, currentCwd, currentFs, installedPackages, metrics, {
+        skipSnippetExpansion: true,
+        env: currentEnvRef,
+        stdin: currentInput
+      });
+      if (stepRes.isError) {
+        return withExpansionMeta(stepRes);
+      }
+      currentInput = stepRes.output;
+      if (stepRes.newFs) currentFs = stepRes.newFs;
+      if (stepRes.newCwd) currentCwd = stepRes.newCwd;
+      if (stepRes.newEnv) currentEnvRef = stepRes.newEnv;
+    }
+
+    return withExpansionMeta({
+      output: currentInput || '',
+      newFs: currentFs,
+      newCwd: currentCwd,
+      newEnv: currentEnvRef !== currentEnv ? currentEnvRef : undefined
     });
-    if (leftRes.isError) {
-      return withExpansionMeta(leftRes);
-    }
-
-    const rightTokens = tokenizeCommandLine(rightCmd);
-    const rightTool = rightTokens[0];
-
-    if (rightTool === 'jq') {
-      if (!installedPackages.includes('jq')) {
-        return withExpansionMeta({ output: 'sh: jq: not found (Try: apk add jq or apk add devops)', isError: true });
-      }
-      try {
-        const parsed = JSON.parse(leftRes.output.trim());
-        return withExpansionMeta({
-          output: JSON.stringify(parsed, null, 2),
-          newFs: leftRes.newFs,
-          newCwd: leftRes.newCwd,
-          newEnv: leftRes.newEnv
-        });
-      } catch {
-        return withExpansionMeta({
-          output: leftRes.output,
-          newFs: leftRes.newFs,
-          newCwd: leftRes.newCwd,
-          newEnv: leftRes.newEnv
-        });
-      }
-    } else if (rightTool === 'grep') {
-      const term = rightTokens[1] || '';
-      const lines = leftRes.output.split('\n').filter(l => l.toLowerCase().includes(term.toLowerCase()));
-      return withExpansionMeta({ output: lines.join('\n'), newFs: leftRes.newFs, newCwd: leftRes.newCwd, newEnv: leftRes.newEnv });
-    } else if (rightTool === 'strings') {
-      const lines = (leftRes.output.match(/[A-Za-z0-9_./\-]{4,}/g) || []).slice(0, 30);
-      return withExpansionMeta({ output: lines.join('\n'), newFs: leftRes.newFs, newCwd: leftRes.newCwd, newEnv: leftRes.newEnv });
-    }
-    return withExpansionMeta(leftRes);
   }
 
   // 2.5 Handle trailing background operator `&` (outside quotes, not `&&`)
@@ -801,7 +853,7 @@ export function parseAndExecuteCommand(
 
   // If redirecting, intercept standard output and write into VFS
   if (redirectFile) {
-    const runRes = executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages, metrics, expandedCmdStr, currentEnv);
+    const runRes = executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages, metrics, expandedCmdStr, currentEnv, internalOpts?.stdin);
     if (runRes.isError) {
       return withExpansionMeta(runRes);
     }
@@ -830,7 +882,7 @@ export function parseAndExecuteCommand(
   }
 
   return withExpansionMeta(
-    executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages, metrics, expandedCmdStr, currentEnv)
+    executeBasicCommand(commandName, args.slice(1), cwd, fs, installedPackages, metrics, expandedCmdStr, currentEnv, internalOpts?.stdin)
   );
 }
 
@@ -842,7 +894,8 @@ function executeBasicCommand(
   installedPackages: string[],
   metrics?: LiveMetricsSnapshot,
   rawLine?: string,
-  env: Record<string, string> = DEFAULT_SHELL_ENV
+  env: Record<string, string> = DEFAULT_SHELL_ENV,
+  stdin?: string
 ): CommandResult {
   // Handle inline variable assignment `VAR=VALUE`
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(cmdName)) {
@@ -987,12 +1040,16 @@ Tip: "metamask <cmd>" aliases "wallet <cmd>". Run "crypto --help" & "cast --help
         };
       }
 
-      const tab =
-        sub === 'transfer' || sub === 'send' || sub === 'sweep'
-          ? 'transfer'
-          : sub === 'seeds' || sub === 'seed' || sub === 'vault'
-          ? 'seeds'
-          : 'connect';
+      const isTransferSub = sub === 'transfer' || sub === 'send' || sub === 'sweep';
+      const isSeedsSub = sub === 'seeds' || sub === 'seed' || sub === 'vault';
+      const isConnectSub = sub === 'connect' || sub === 'watch' || sub === 'open' || sub === 'hub';
+      if (!isTransferSub && !isSeedsSub && !isConnectSub) {
+        return {
+          output: `${cmdName}: unknown subcommand '${sub}'. Run 'wallet --help' for usage.`,
+          isError: true
+        };
+      }
+      const tab = isTransferSub ? 'transfer' : isSeedsSub ? 'seeds' : 'connect';
       const destArg = args[1] && !args[1].startsWith('-') ? args[1] : undefined;
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
@@ -1109,11 +1166,18 @@ Tip: "metamask <cmd>" aliases "wallet <cmd>". Run "crypto --help" & "cast --help
       return executeBasicCommand('ls', ['-la'], cwd, fs, installedPackages, metrics);
 
     case 'cat': {
-      if (args.length === 0) {
+      if (args.length === 0 || (args.length === 1 && args[0] === '-')) {
+        if (stdin !== undefined) {
+          return { output: stdin };
+        }
         return { output: 'cat: missing filename', isError: true };
       }
       const outChunks: string[] = [];
       for (const target of args) {
+        if (target === '-') {
+          if (stdin !== undefined) outChunks.push(stdin);
+          continue;
+        }
         const expanded = target === '~' ? '/home/root' : target.startsWith('~/') ? `/home/root/${target.slice(2)}` : target;
         const targetPath = resolveAbsolutePath(cwd, expanded);
         const node = getNode(fs, targetPath);
@@ -1126,6 +1190,242 @@ Tip: "metamask <cmd>" aliases "wallet <cmd>". Run "crypto --help" & "cast --help
         outChunks.push(node.content || '');
       }
       return { output: outChunks.join('\n') };
+    }
+
+    case 'head': {
+      let lineCount = 10;
+      let fileTarget: string | null = null;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-n' && args[i + 1]) {
+          lineCount = parseInt(args[i + 1], 10) || 10;
+          i++;
+        } else if (a.startsWith('-n')) {
+          lineCount = parseInt(a.slice(2), 10) || 10;
+        } else if (/^-\d+$/.test(a)) {
+          lineCount = parseInt(a.slice(1), 10) || 10;
+        } else if (!a.startsWith('-')) {
+          fileTarget = a;
+        }
+      }
+
+      let textToSlice = '';
+      if (fileTarget && fileTarget !== '-') {
+        const expanded = fileTarget === '~' ? '/home/root' : fileTarget.startsWith('~/') ? `/home/root/${fileTarget.slice(2)}` : fileTarget;
+        const targetPath = resolveAbsolutePath(cwd, expanded);
+        const node = getNode(fs, targetPath);
+        if (!node) {
+          return { output: `head: ${fileTarget}: No such file or directory`, isError: true };
+        }
+        if (node.type === 'dir') {
+          return { output: `head: ${fileTarget}: Is a directory`, isError: true };
+        }
+        textToSlice = node.content || '';
+      } else if (stdin !== undefined) {
+        textToSlice = stdin;
+      } else {
+        return { output: '' };
+      }
+
+      const lines = textToSlice.split('\n');
+      return { output: lines.slice(0, lineCount).join('\n') };
+    }
+
+    case 'tail': {
+      let lineCount = 10;
+      let fileTarget: string | null = null;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-n' && args[i + 1]) {
+          lineCount = parseInt(args[i + 1], 10) || 10;
+          i++;
+        } else if (a.startsWith('-n')) {
+          lineCount = parseInt(a.slice(2), 10) || 10;
+        } else if (/^-\d+$/.test(a)) {
+          lineCount = parseInt(a.slice(1), 10) || 10;
+        } else if (!a.startsWith('-')) {
+          fileTarget = a;
+        }
+      }
+
+      let textToSlice = '';
+      if (fileTarget && fileTarget !== '-') {
+        const expanded = fileTarget === '~' ? '/home/root' : fileTarget.startsWith('~/') ? `/home/root/${fileTarget.slice(2)}` : fileTarget;
+        const targetPath = resolveAbsolutePath(cwd, expanded);
+        const node = getNode(fs, targetPath);
+        if (!node) {
+          return { output: `tail: ${fileTarget}: No such file or directory`, isError: true };
+        }
+        if (node.type === 'dir') {
+          return { output: `tail: ${fileTarget}: Is a directory`, isError: true };
+        }
+        textToSlice = node.content || '';
+      } else if (stdin !== undefined) {
+        textToSlice = stdin;
+      } else {
+        return { output: '' };
+      }
+
+      const lines = textToSlice.split('\n');
+      return { output: lines.slice(-lineCount).join('\n') };
+    }
+
+    case 'grep': {
+      let pattern = '';
+      let fileTarget: string | null = null;
+      let ignoreCase = false;
+      let invert = false;
+      let countOnly = false;
+
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-i' || a === '--ignore-case') ignoreCase = true;
+        else if (a === '-v' || a === '--invert-match') invert = true;
+        else if (a === '-c' || a === '--count') countOnly = true;
+        else if (a.startsWith('-')) {
+          if (a.includes('i')) ignoreCase = true;
+          if (a.includes('v')) invert = true;
+          if (a.includes('c')) countOnly = true;
+        } else if (!pattern) {
+          pattern = a;
+        } else if (!fileTarget) {
+          fileTarget = a;
+        }
+      }
+
+      let sourceText = '';
+      if (fileTarget && fileTarget !== '-') {
+        const expanded = fileTarget === '~' ? '/home/root' : fileTarget.startsWith('~/') ? `/home/root/${fileTarget.slice(2)}` : fileTarget;
+        const targetPath = resolveAbsolutePath(cwd, expanded);
+        const node = getNode(fs, targetPath);
+        if (!node) {
+          return { output: `grep: ${fileTarget}: No such file or directory`, isError: true };
+        }
+        sourceText = node.content || '';
+      } else if (stdin !== undefined) {
+        sourceText = stdin;
+      } else {
+        return { output: '' };
+      }
+
+      const lines = sourceText.split('\n');
+      const matched = lines.filter(l => {
+        const match = ignoreCase
+          ? l.toLowerCase().includes(pattern.toLowerCase())
+          : l.includes(pattern);
+        return invert ? !match : match;
+      });
+
+      if (countOnly) {
+        return { output: String(matched.length) };
+      }
+      return { output: matched.join('\n') };
+    }
+
+    case 'wc': {
+      const countLines = args.includes('-l');
+      const countWords = args.includes('-w');
+      const countChars = args.includes('-c') || args.includes('-m');
+      const fileTarget = args.find(a => !a.startsWith('-'));
+
+      let sourceText = '';
+      if (fileTarget && fileTarget !== '-') {
+        const expanded = fileTarget === '~' ? '/home/root' : fileTarget.startsWith('~/') ? `/home/root/${fileTarget.slice(2)}` : fileTarget;
+        const targetPath = resolveAbsolutePath(cwd, expanded);
+        const node = getNode(fs, targetPath);
+        if (!node) {
+          return { output: `wc: ${fileTarget}: No such file or directory`, isError: true };
+        }
+        sourceText = node.content || '';
+      } else if (stdin !== undefined) {
+        sourceText = stdin;
+      } else {
+        return { output: '' };
+      }
+
+      const numLines = sourceText ? sourceText.split('\n').length - (sourceText.endsWith('\n') ? 1 : 0) : 0;
+      const numWords = sourceText ? (sourceText.trim().match(/\S+/g) || []).length : 0;
+      const numBytes = sourceText ? new TextEncoder().encode(sourceText).length : 0;
+
+      if (countLines && !countWords && !countChars) {
+        return { output: `${String(numLines).padStart(7)}${fileTarget ? ` ${fileTarget}` : ''}` };
+      }
+      if (countWords && !countLines && !countChars) {
+        return { output: `${String(numWords).padStart(7)}${fileTarget ? ` ${fileTarget}` : ''}` };
+      }
+      if (countChars && !countLines && !countWords) {
+        return { output: `${String(numBytes).padStart(7)}${fileTarget ? ` ${fileTarget}` : ''}` };
+      }
+      return {
+        output: `${String(numLines).padStart(7)} ${String(numWords).padStart(7)} ${String(numBytes).padStart(7)}${fileTarget ? ` ${fileTarget}` : ''}`
+      };
+    }
+
+    case 'sort': {
+      const reverse = args.includes('-r');
+      const numeric = args.includes('-n');
+      const unique = args.includes('-u');
+      const fileTarget = args.find(a => !a.startsWith('-'));
+
+      let sourceText = '';
+      if (fileTarget && fileTarget !== '-') {
+        const expanded = fileTarget === '~' ? '/home/root' : fileTarget.startsWith('~/') ? `/home/root/${fileTarget.slice(2)}` : fileTarget;
+        const targetPath = resolveAbsolutePath(cwd, expanded);
+        const node = getNode(fs, targetPath);
+        if (!node) return { output: `sort: ${fileTarget}: No such file or directory`, isError: true };
+        sourceText = node.content || '';
+      } else if (stdin !== undefined) {
+        sourceText = stdin;
+      }
+
+      let lines = sourceText.split('\n').filter(l => l.length > 0);
+      if (unique) lines = Array.from(new Set(lines));
+      lines.sort((a, b) => {
+        if (numeric) {
+          const na = parseFloat(a) || 0;
+          const nb = parseFloat(b) || 0;
+          return reverse ? nb - na : na - nb;
+        }
+        return reverse ? b.localeCompare(a) : a.localeCompare(b);
+      });
+      return { output: lines.join('\n') };
+    }
+
+    case 'uniq': {
+      const count = args.includes('-c');
+      const fileTarget = args.find(a => !a.startsWith('-'));
+      let sourceText = '';
+      if (fileTarget && fileTarget !== '-') {
+        const expanded = fileTarget === '~' ? '/home/root' : fileTarget.startsWith('~/') ? `/home/root/${fileTarget.slice(2)}` : fileTarget;
+        const targetPath = resolveAbsolutePath(cwd, expanded);
+        const node = getNode(fs, targetPath);
+        if (!node) return { output: `uniq: ${fileTarget}: No such file or directory`, isError: true };
+        sourceText = node.content || '';
+      } else if (stdin !== undefined) {
+        sourceText = stdin;
+      }
+
+      const lines = sourceText.split('\n');
+      const result: string[] = [];
+      let prev = '';
+      let countNum = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const cur = lines[i];
+        if (i === 0) {
+          prev = cur;
+          countNum = 1;
+        } else if (cur === prev) {
+          countNum++;
+        } else {
+          result.push(count ? `${String(countNum).padStart(7)} ${prev}` : prev);
+          prev = cur;
+          countNum = 1;
+        }
+      }
+      if (lines.length > 0) {
+        result.push(count ? `${String(countNum).padStart(7)} ${prev}` : prev);
+      }
+      return { output: result.join('\n') };
     }
 
     case 'touch': {
@@ -1173,17 +1473,27 @@ Tip: "metamask <cmd>" aliases "wallet <cmd>". Run "crypto --help" & "cast --help
       if (args.length === 0) {
         return { output: 'rm: missing operand', isError: true };
       }
-      const isRecursive = args.includes('-rf') || args.includes('-r') || args.includes('-f') || args.includes('-rf');
+      const isRecursive = args.some(a => a === '-rf' || a === '-fr' || a === '-r' || a === '-R' || a === '-f');
       const filteredArgs = args.filter(a => !a.startsWith('-'));
       if (filteredArgs.length === 0) {
         return { output: 'rm: missing operand', isError: true };
       }
-      const target = filteredArgs[0];
-      const res = deleteNode(fs, cwd, target, isRecursive);
-      if (res.error) {
-        return { output: res.error, isError: true };
+      let currentFs = fs;
+      const errors: string[] = [];
+      let mutated = false;
+      for (const target of filteredArgs) {
+        const res = deleteNode(currentFs, cwd, target, isRecursive);
+        if (res.error) {
+          errors.push(res.error);
+        } else {
+          currentFs = res.fs;
+          mutated = true;
+        }
       }
-      return { output: '', newFs: res.fs };
+      if (errors.length > 0) {
+        return { output: errors.join('\n'), isError: true, newFs: mutated ? currentFs : undefined };
+      }
+      return { output: '', newFs: currentFs };
     }
 
     case 'echo': {
@@ -1196,7 +1506,8 @@ Tip: "metamask <cmd>" aliases "wallet <cmd>". Run "crypto --help" & "cast --help
 
     case 'uname': {
       if (args.includes('-a')) {
-        return { output: 'Linux alpine-ish 4.19.0-ish-x86_64 #1 SMP PREEMPT Wed May 20 12:20:01 UTC 2026 i686 GNU/Linux' };
+        const hostName = (getNode(fs, '/etc/hostname')?.content || 'ish-alpine').trim() || 'ish-alpine';
+        return { output: `Linux ${hostName} 4.19.0-ish-x86_64 #1 SMP PREEMPT Wed May 20 12:20:01 UTC 2026 i686 GNU/Linux` };
       }
       return { output: 'Linux' };
     }
@@ -1440,16 +1751,70 @@ content-type: text/html; charset=UTF-8`
       }
       const actionIdx = args.indexOf(action);
       const actionArgs = actionIdx >= 0 ? args.slice(actionIdx + 1) : [];
-      const updateCacheFlag = args.includes('-U') || args.includes('--update-cache');
+      const updateCacheFlag = args.includes('-U') || args.includes('--update-cache') || args.includes('--no-cache');
 
       if (action === 'update') {
+        const releaseRaw = (getNode(fs, '/etc/alpine-release')?.content || '3.19.1').trim();
+        const isAlpine314 = releaseRaw.startsWith('3.14');
+        const branch = isAlpine314 ? 'v3.14' : 'v3.19';
+        const verTag = isAlpine314 ? '3.14.8' : '3.19.1';
         return {
-          output: `fetch http://dl-cdn.alpinelinux.org/alpine/v3.19/main/x86/APKINDEX.tar.gz
-fetch http://dl-cdn.alpinelinux.org/alpine/v3.19/community/x86/APKINDEX.tar.gz
-v3.19.1-103-g26d6a80436 [http://dl-cdn.alpinelinux.org/alpine/v3.19/main]
-v3.19.1-98-g2c19e51921 [http://dl-cdn.alpinelinux.org/alpine/v3.19/community]
-OK: 20436 distinct packages available`
+          output: `fetch http://dl-cdn.alpinelinux.org/alpine/${branch}/main/x86/APKINDEX.tar.gz
+fetch http://dl-cdn.alpinelinux.org/alpine/${branch}/community/x86/APKINDEX.tar.gz
+${branch === 'v3.14' ? 'v3.14.8-64-g19d2b07e12' : 'v3.19.1-103-g26d6a80436'} [http://dl-cdn.alpinelinux.org/alpine/${branch}/main]
+${branch === 'v3.14' ? 'v3.14.8-41-g8a91c34f09' : 'v3.19.1-98-g2c19e51921'} [http://dl-cdn.alpinelinux.org/alpine/${branch}/community]
+OK: ${verTag === '3.14.8' ? '14920' : '20436'} distinct packages available`
         };
+      } else if (action === 'search') {
+        const isExact = actionArgs.includes('-e') || actionArgs.includes('--exact') || args.includes('-e') || args.includes('--exact');
+        const isVerbose = actionArgs.includes('-v') || actionArgs.includes('--verbose') || args.includes('-v') || args.includes('--verbose');
+        const queryTerms = actionArgs.filter(p => !p.startsWith('-'));
+
+        if (queryTerms.length === 0) {
+          const lines = INITIAL_PACKAGES.map(p => 
+            isVerbose ? `${p.name}-${p.version} - ${p.description}` : `${p.name}-${p.version}`
+          );
+          return { output: lines.join('\n') };
+        }
+
+        const results: string[] = [];
+        const seen = new Set<string>();
+
+        for (const term of queryTerms) {
+          const lowerTerm = term.toLowerCase();
+          
+          if (isExact) {
+            const exactMatch = INITIAL_PACKAGES.find(p => p.name.toLowerCase() === lowerTerm);
+            if (exactMatch && !seen.has(exactMatch.name)) {
+              seen.add(exactMatch.name);
+              results.push(isVerbose ? `${exactMatch.name}-${exactMatch.version} - ${exactMatch.description}` : `${exactMatch.name}-${exactMatch.version}`);
+              continue;
+            }
+            if (BUNDLE_ALIASES[lowerTerm]) {
+              const aliases = BUNDLE_ALIASES[lowerTerm];
+              for (const aliasPkg of aliases) {
+                const match = INITIAL_PACKAGES.find(p => p.name.toLowerCase() === aliasPkg.toLowerCase());
+                if (match && !seen.has(term)) {
+                  seen.add(term);
+                  results.push(isVerbose ? `${term}-${match.version} - ${match.description}` : `${term}-${match.version}`);
+                  break;
+                }
+              }
+            }
+          } else {
+            const matches = INITIAL_PACKAGES.filter(p => 
+              p.name.toLowerCase().includes(lowerTerm) || p.description.toLowerCase().includes(lowerTerm)
+            );
+            for (const m of matches) {
+              if (!seen.has(m.name)) {
+                seen.add(m.name);
+                results.push(isVerbose ? `${m.name}-${m.version} - ${m.description}` : `${m.name}-${m.version}`);
+              }
+            }
+          }
+        }
+
+        return { output: results.join('\n') };
       } else if (action === 'upgrade') {
         const bumpPkgVersion = (ver: string): string => {
           const revMatch = ver.match(/^(.*-r)(\d+)$/);
@@ -1529,9 +1894,12 @@ OK: 20436 distinct packages available`
         if (rawPkgNames.length === 0) {
           return { output: 'apk del: missing package name', isError: true };
         }
-        const pkgName = rawPkgNames[0];
+        const uniquePkgs = Array.from(new Set(rawPkgNames));
+        const purgeLines = uniquePkgs
+          .map((pkg, idx) => `(${idx + 1}/${uniquePkgs.length}) Purging ${pkg}...`)
+          .join('\n');
         return {
-          output: `(1/1) Purging ${pkgName}...\nOK: ${pkgName} uninstalled.`
+          output: `${purgeLines}\nOK: ${uniquePkgs.join(', ')} uninstalled.`
         };
       } else if (action === 'info') {
         return {
@@ -1547,13 +1915,54 @@ OK: 20436 distinct packages available`
       if (!installedPackages.includes('nmap')) {
         return { output: 'sh: nmap: not found (Try: apk add nmap or apk add recon)', isError: true };
       }
-      const target = args.find(a => !a.startsWith('-')) || 'scanme.nmap.org';
+      const isTcpConnect = args.includes('-sT');
+      let topPortsCount = 0;
+      let target = '';
+
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '--top-ports' && args[i + 1]) {
+          topPortsCount = parseInt(args[i + 1], 10) || 20;
+          i++;
+        } else if (a.startsWith('--top-ports=')) {
+          topPortsCount = parseInt(a.slice(12), 10) || 20;
+        } else if (a === '-p' && args[i + 1]) {
+          i++;
+        } else if (!a.startsWith('-')) {
+          target = a;
+        }
+      }
+
+      if (!target) target = '127.0.0.1';
+
+      const scanDate = new Date().toISOString().slice(0, 19).replace('T', ' ');
+      const isLocalhost = target === '127.0.0.1' || target === 'localhost' || target === '::1';
+
+      if (isLocalhost) {
+        const closedCount = topPortsCount > 0 ? Math.max(1, topPortsCount - 2) : 998;
+        const scanTypeNote = isTcpConnect ? 'conn-refused' : 'reset';
+
+        return {
+          output: `Starting Nmap 7.94 ( https://nmap.org ) at ${scanDate} UTC
+Nmap scan report for localhost (${target})
+Host is up (0.000085s latency).
+Not shown: ${closedCount} closed tcp ports (${scanTypeNote})
+PORT     STATE SERVICE
+22/tcp   open  ssh
+80/tcp   open  http
+
+Nmap done: 1 IP address (1 host up) scanned in 0.08 seconds`
+        };
+      }
+
+      const resolvedIp = target === 'scanme.nmap.org' ? '45.33.32.156' : '93.184.216.34';
+      const closedCount = topPortsCount > 0 ? Math.max(1, topPortsCount - 3) : 996;
       return {
-        output: `Starting Nmap 7.94 ( https://nmap.org ) at ${new Date().toISOString().slice(0, 19).replace('T', ' ')} UTC
-Nmap scan report for ${target} (93.184.216.34)
+        output: `Starting Nmap 7.94 ( https://nmap.org ) at ${scanDate} UTC
+Nmap scan report for ${target} (${resolvedIp})
 Host is up (0.012s latency).
-rDNS record for 93.184.216.34: ${target}
-Not shown: 996 closed tcp ports (reset)
+rDNS record for ${resolvedIp}: ${target}
+Not shown: ${closedCount} closed tcp ports (reset)
 PORT     STATE SERVICE    VERSION
 22/tcp   open  ssh        OpenSSH 9.6 (protocol 2.0)
 80/tcp   open  http       nginx 1.24.0 (Alpine Linux)
@@ -2502,24 +2911,57 @@ sshd        812 root    3u  IPv4  21092      0t0  TCP *:22 (LISTEN)`
       if (!installedPackages.includes('binutils')) {
         return { output: 'sh: strings: not found (Try: apk add binutils or apk add forensics)', isError: true };
       }
-      const target = args[0];
+      const target = args.find(a => !a.startsWith('-'));
+      if (!target && stdin !== undefined) {
+        const matches = stdin.match(/[A-Za-z0-9_./\-]{4,}/g) || [];
+        return { output: matches.slice(0, 30).join('\n') };
+      }
       if (target) {
         const absPath = resolveAbsolutePath(cwd, target);
+        if (target.includes('busybox') || absPath === '/bin/busybox') {
+          return {
+            output: `/lib/ld-musl-x86.so.1
+libc.musl-x86.so.1
+BusyBox v1.36.1 (2023-11-07 18:53:09 UTC) multi-call binary.
+Usage: busybox [function [arguments]...]
+   or: busybox --list[-full]
+   or: busybox --install [-s] [DIR]
+   or: function [arguments]...
+__libc_start_main
+stdout
+stderr
+stdin
+putenv
+getenv
+setenv
+malloc
+free
+printf
+puts
+sprintf
+snprintf
+strcmp
+strncmp
+strlen
+memset
+memcpy`
+          };
+        }
         const node = getNode(fs, absPath);
         if (node && node.type === 'file' && node.content) {
           const matches = node.content.match(/[A-Za-z0-9_./\-]{4,}/g) || [];
-          if (matches.length > 0) return { output: matches.slice(0, 25).join('\n') };
+          if (matches.length > 0) return { output: matches.slice(0, 30).join('\n') };
         }
       }
       return {
-        output: `/lib/ld-musl-x86_64.so.1
-libc.musl-x86_64.so.1
+        output: `/lib/ld-musl-x86.so.1
+libc.musl-x86.so.1
+BusyBox v1.36.1 (2023-11-07 18:53:09 UTC) multi-call binary.
 __libc_start_main
 GLIBC_2.2.5
 puts
 printf
-exit
-AWAVAUATUSH`
+exit`
       };
     }
 
@@ -2737,11 +3179,16 @@ s   k 2   0   a   k 2   0   1 9   s 2   1   9 0 2 8 1
       if (!installedPackages.includes('neofetch')) {
         return { output: 'sh: neofetch: not found (Try: apk add neofetch)', isError: true };
       }
+      const releaseRaw = (getNode(fs, '/etc/alpine-release')?.content || '3.19.1').trim();
+      const hostName = (getNode(fs, '/etc/hostname')?.content || 'ish-alpine').trim() || 'ish-alpine';
+      const osLabel = releaseRaw.toLowerCase().includes('debian')
+        ? `${releaseRaw} x86`
+        : `Alpine Linux v${releaseRaw} x86`;
       return {
         output: `${ALPINE_LOGO_ASCII}
-\x1b[1;34mroot\x1b[0m@\x1b[1;34mish-alpine\x1b[0m
+\x1b[1;34mroot\x1b[0m@\x1b[1;34m${hostName}\x1b[0m
 --------------
-\x1b[1;34mOS\x1b[0m: Alpine Linux v3.19 x86
+\x1b[1;34mOS\x1b[0m: ${osLabel}
 \x1b[1;34mHost\x1b[0m: iSH Emulator iPad Pro (A12X)
 \x1b[1;34mKernel\x1b[0m: iSH-Linux 4.19.0-ish
 \x1b[1;34mUptime\x1b[0m: 1 hour, 24 mins
@@ -3083,11 +3530,21 @@ Merkle Root: 4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b`
       return { output: `Enabled zsh option(s): ${args.join(' ')}` };
     }
 
-    default:
+    default: {
+      const lower = cmdName.toLowerCase();
+      const pkgMatch = INITIAL_PACKAGES.find(p => p.name.toLowerCase() === lower);
+      if (pkgMatch) {
+        const provStr = pkgMatch.commands.length > 0 ? ` (provides: ${pkgMatch.commands.join(', ')})` : '';
+        return {
+          output: `sh: ${cmdName}: command not found. '${cmdName}' is an Alpine package${provStr}. Install with: apk add ${cmdName}`,
+          isError: true
+        };
+      }
       return {
         output: `sh: ${cmdName}: not found (Type "help" for a list of available commands)`,
         isError: true
       };
+    }
   }
 }
 

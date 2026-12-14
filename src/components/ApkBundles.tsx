@@ -12,10 +12,7 @@ import {
   Sparkles, 
   Check, 
   Play, 
-  ShieldCheck, 
-  ArrowRight,
   Flame,
-  Bug,
   Lock,
   Layers,
   Trash2,
@@ -184,7 +181,7 @@ export default function ApkBundles({
       setInstalledPackages(prev => prev.filter(p => p !== pkgName));
     } else {
       onExecuteCommand(`apk add ${pkgName}`);
-      setInstalledPackages(prev => [...prev, pkgName]);
+      setInstalledPackages(prev => Array.from(new Set([...prev, pkgName])));
     }
   };
 
@@ -193,8 +190,9 @@ export default function ApkBundles({
       {/* Category Filter Navigation */}
       <div className="flex flex-wrap items-center gap-1.5 bg-neutral-950/60 p-1.5 rounded-xl border border-neutral-800/80 select-none">
         <button
+          type="button"
           onClick={() => setSelectedCategory('cybersecurity')}
-          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
             selectedCategory === 'cybersecurity'
               ? 'bg-rose-600 text-white shadow-md shadow-rose-900/30'
               : 'text-neutral-400 hover:text-rose-300 hover:bg-rose-950/20'
@@ -208,8 +206,9 @@ export default function ApkBundles({
         </button>
 
         <button
+          type="button"
           onClick={() => setSelectedCategory('all')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
             selectedCategory === 'all'
               ? 'bg-neutral-800 text-white'
               : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900'
@@ -219,8 +218,9 @@ export default function ApkBundles({
         </button>
 
         <button
+          type="button"
           onClick={() => setSelectedCategory('sysadmin')}
-          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
             selectedCategory === 'sysadmin'
               ? 'bg-indigo-600 text-white shadow-md shadow-indigo-900/30'
               : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900'
@@ -231,8 +231,9 @@ export default function ApkBundles({
         </button>
 
         <button
+          type="button"
           onClick={() => setSelectedCategory('development')}
-          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
             selectedCategory === 'development'
               ? 'bg-indigo-600 text-white shadow-md shadow-indigo-900/30'
               : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900'
@@ -243,8 +244,9 @@ export default function ApkBundles({
         </button>
 
         <button
+          type="button"
           onClick={() => setSelectedCategory('fun')}
-          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
             selectedCategory === 'fun'
               ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/30'
               : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-900'
@@ -340,9 +342,10 @@ export default function ApkBundles({
                   return (
                     <button
                       key={pkg}
+                      type="button"
                       onClick={() => handleToggleSinglePackage(pkg)}
                       title={`Click to ${isPkgInstalled ? 'uninstall' : 'install'} ${pkg}`}
-                      className={`text-[11px] font-mono px-2 py-0.5 rounded-md border flex items-center space-x-1 transition-all ${
+                      className={`text-[11px] font-mono px-2 py-0.5 rounded-md border flex items-center space-x-1 transition-all cursor-pointer ${
                         isPkgInstalled
                           ? 'bg-neutral-950 text-emerald-400 border-emerald-900/60 font-semibold'
                           : 'bg-neutral-950/60 text-neutral-400 border-neutral-800 hover:border-neutral-700'
@@ -358,8 +361,9 @@ export default function ApkBundles({
               {/* Action Buttons: Batch Install / Uninstall / Toggle Drawer */}
               <div className="flex items-center justify-between pt-2 border-t border-neutral-800/80">
                 <button
+                  type="button"
                   onClick={() => setExpandedBundle(isExpanded ? null : bundle.id)}
-                  className="text-[11px] text-neutral-400 hover:text-neutral-200 flex items-center space-x-1"
+                  className="text-[11px] text-neutral-400 hover:text-neutral-200 flex items-center space-x-1 cursor-pointer"
                 >
                   <TermIcon size={12} className={theme.accent} />
                   <span>{isExpanded ? 'Hide Sample Commands' : 'View Sample Commands'}</span>
@@ -369,20 +373,22 @@ export default function ApkBundles({
                   {isComplete ? (
                     <>
                       <button
+                        type="button"
                         onClick={() => handleUninstallBundle(bundle)}
-                        className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-400 hover:bg-rose-950/20 text-[10px] border border-neutral-800 flex items-center space-x-1"
+                        className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-400 hover:bg-rose-950/20 text-[10px] border border-neutral-800 flex items-center space-x-1 cursor-pointer"
                         title="Uninstall all tools in this bundle"
                       >
                         <Trash2 size={12} />
                         <span className="hidden sm:inline">Uninstall</span>
                       </button>
                       <button
+                        type="button"
                         onClick={() => {
                           if (bundle.sampleCommands[0]) {
                             onExecuteCommand(bundle.sampleCommands[0].cmd);
                           }
                         }}
-                        className="bg-neutral-800 hover:bg-neutral-700 text-neutral-200 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1"
+                        className="bg-neutral-800 hover:bg-neutral-700 text-neutral-200 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1 cursor-pointer"
                       >
                         <Play size={11} className="text-emerald-400" />
                         <span>Run Demo</span>
@@ -390,8 +396,9 @@ export default function ApkBundles({
                     </>
                   ) : (
                     <button
+                      type="button"
                       onClick={() => handleInstallBundle(bundle)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1.5 shadow transition-all ${theme.btnBg}`}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1.5 shadow transition-all cursor-pointer ${theme.btnBg}`}
                     >
                       <Zap size={13} />
                       <span>Install Bundle ({bundle.packages.length} pkgs)</span>

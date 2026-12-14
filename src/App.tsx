@@ -16,8 +16,37 @@ import Terminal from './components/Terminal';
 import FileExplorer from './components/FileExplorer';
 import FileImportModal from './components/FileImportModal';
 import ConnectWalletModal from './components/ConnectWalletModal';
+import FirebaseAccountModal from './components/FirebaseAccountModal';
 import Dashboard from './components/Dashboard';
 import FooterSystemMonitor from './components/FooterSystemMonitor';
+import {
+  auth,
+  consumeGoogleRedirectResult,
+  onAuthStateChanged,
+  signInWithGoogle,
+  signInWithGoogleRedirect,
+  signOutFirebase,
+  type User
+} from './firebase';
+import {
+  WatchlistAddress,
+  applyMergedCloudFavorites,
+  applyMergedCloudSeeds,
+  deleteFavoriteFromCloud,
+  deleteSeedFromCloud,
+  deleteWatchlistBookmark,
+  ensureUserWorkspaceAndProfile,
+  loadCloudWorkspaceSnapshot,
+  pushLocalWorkspaceToCloud,
+  saveCloudWorkspacePrefs,
+  saveWatchlistBookmark,
+  syncFavoriteToCloud,
+  syncSeedToCloud,
+  syncWorkspaceFileToCloud
+} from './utils/firebaseSync';
+import { loadFavoriteCommands, type FavoriteCommand } from './utils/favoriteCommands';
+import { loadSavedSeedEntries, type SavedSeedEntry } from './utils/seedVault';
+import { writeNodeInMemory, ensureDirRecursive } from './utils/fs';
 import {
   ConnectedWalletState,
   DiscoveredWalletProvider,
@@ -33,7 +62,9 @@ import {
   fetchErc20TokenInfo,
   fetchLiveNativeBalance,
   findAuthorizedEvmProviderQuietly,
+  formatWalletError,
   getEvmChainMeta,
+  isEmbeddedIframe,
   isMetaMaskProvider,
   loadPersistedWalletConnection,
   pickFundedEvmChain,
@@ -77,7 +108,10 @@ import {
   CheckCircle2,
   Edit3,
   Wallet,
-  Send
+  Send,
+  Cloud,
+  Package,
+  Settings
 } from 'lucide-react';
 
 export default function App() {
@@ -147,11 +181,29 @@ export default function App() {
   const latestFsRef = useRef<VFileSystem>(fs);
   latestFsRef.current = fs;
 
-  // Modal dialog states
+  // Modal dialog states & active root OS environment
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const [isHelpOpen, setIsHelpOpen] = useState(false);
   const [isRootMenuOpen, setIsRootMenuOpen] = useState(false);
   const [isConfirmFormatOpen, setIsConfirmFormatOpen] = useState(false);
+  const [activeRootId, setActiveRootId] = useState<'alpine319' | 'alpine314' | 'debian12'>('alpine319');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isConfirmFormatOpen) {
+        setIsConfirmFormatOpen(false);
+      } else if (isRootMenuOpen) {
+        setIsRootMenuOpen(false);
+      } else if (isHelpOpen) {
+        setIsHelpOpen(false);
+      } else if (isAboutOpen) {
+        setIsAboutOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isConfirmFormatOpen, isRootMenuOpen, isHelpOpen, isAboutOpen]);
 
   // Real Wallet Connection & Seed Vault states
   const [isWalletModalOpen, setIsWalletModalOpen] = useState(false);
@@ -166,6 +218,34 @@ export default function App() {
   const [walletError, setWalletError] = useState<string | null>(null);
   const [signingWallet, setSigningWallet] = useState(false);
   const activeRawProviderRef = useRef<unknown>(null);
+  const [providerBindNonce, setProviderBindNonce] = useState(0);
+
+  const setActiveRawProvider = React.useCallback((raw: unknown) => {
+    activeRawProviderRef.current = raw;
+    setProviderBindNonce((n) => n + 1);
+  }, []);
+
+  // Firebase Auth & Cloud Workspace Sync states
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
+  const [signingInGoogle, setSigningInGoogle] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [cloudWatchlist, setCloudWatchlist] = useState<WatchlistAddress[]>([]);
+  const [cloudCounts, setCloudCounts] = useState({
+    favorites: 0,
+    seeds: 0,
+    files: 0,
+    watchlist: 0
+  });
+  const cloudHydratedUidRef = useRef<string | null>(null);
+  const syncedFavMapRef = useRef<Map<string, string>>(new Map());
+  const syncedSeedMapRef = useRef<Map<string, string>>(new Map());
+  const suppressingLocalSyncEventsRef = useRef(false);
+  const latestPrefsRef = useRef({ themeId: theme.id, fontSize, cwd, installedPackages });
+  latestPrefsRef.current = { themeId: theme.id, fontSize, cwd, installedPackages };
 
   const updateConnectedWalletState = React.useCallback(
     (
@@ -189,6 +269,7 @@ export default function App() {
   );
 
   const openWalletModal = (tab: 'connect' | 'transfer' | 'seeds' = 'connect', destAddress?: string) => {
+    setWalletError(null);
     setWalletTransferDestPrefill(destAddress);
     setWalletModalTab(tab);
     setIsWalletModalOpen(true);
@@ -245,6 +326,326 @@ export default function App() {
     );
   }, []);
 
+  // Firebase Auth Readiness Gate + Redirect Result Completion
+  useEffect(() => {
+    void consumeGoogleRedirectResult().catch((err) => {
+      const code = (err as { code?: string })?.code || '';
+      const rawMsg = err instanceof Error ? err.message : String(err || '');
+      if (code === 'auth/unauthorized-domain' || /unauthorized-domain/i.test(rawMsg)) {
+        setCloudError(
+          `This domain (${typeof window !== 'undefined' ? window.location.hostname : 'current origin'}) is not yet authorized for Firebase Sign-In.`
+        );
+      } else if (rawMsg) {
+        setCloudError(rawMsg);
+      }
+    });
+
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        cloudHydratedUidRef.current = null;
+        syncedFavMapRef.current.clear();
+        syncedSeedMapRef.current.clear();
+        setCloudWatchlist([]);
+        setCloudCounts({ favorites: 0, seeds: 0, files: 0, watchlist: 0 });
+        setLastSyncedAt(null);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  const pullWorkspaceFromCloud = React.useCallback(async (user: User) => {
+    setCloudSyncing(true);
+    setCloudError(null);
+    try {
+      const livePrefs = latestPrefsRef.current;
+      await ensureUserWorkspaceAndProfile(user, livePrefs);
+      const snap = await loadCloudWorkspaceSnapshot(user.uid);
+
+      if (snap.preferences) {
+        const matchedTheme = TERMINAL_THEMES.find((t) => t.id === snap.preferences?.themeId);
+        if (matchedTheme) setTheme(matchedTheme);
+        if (snap.preferences.fontSize >= 10 && snap.preferences.fontSize <= 24) {
+          setFontSize(snap.preferences.fontSize);
+        }
+        if (snap.preferences.installedPackages.length > 0) {
+          const cloudPkgs = snap.preferences.installedPackages;
+          const mergedPkgs = Array.from(new Set([...livePrefs.installedPackages, ...cloudPkgs]));
+          setInstalledPackages(mergedPkgs);
+          try {
+            localStorage.setItem('ish_web_packages', JSON.stringify(mergedPkgs));
+          } catch {}
+          if (mergedPkgs.length > cloudPkgs.length) {
+            void saveCloudWorkspacePrefs(user.uid, {
+              themeId: matchedTheme?.id || snap.preferences.themeId,
+              fontSize: snap.preferences.fontSize,
+              cwd: snap.preferences.cwd || livePrefs.cwd,
+              installedPackages: mergedPkgs
+            }).catch(() => {});
+          }
+        }
+        if (snap.preferences.cwd && latestFsRef.current[snap.preferences.cwd]?.type === 'dir') {
+          setCwd(snap.preferences.cwd);
+        }
+      }
+
+      suppressingLocalSyncEventsRef.current = true;
+      try {
+        const mergedFavs = applyMergedCloudFavorites(snap.favorites);
+        syncedFavMapRef.current = new Map(
+          snap.favorites.map((f) => [f.id, `${f.name}|${f.command}|${f.category}`])
+        );
+        const mergedSeeds = applyMergedCloudSeeds(snap.seeds);
+        syncedSeedMapRef.current = new Map(
+          snap.seeds.map((s) => [s.id, `${s.label}|${s.updatedAt}|${s.encrypted}`])
+        );
+
+        if (snap.files.length > 0) {
+          let nextFs = { ...latestFsRef.current };
+          for (const f of snap.files) {
+            const parent = f.path.split('/').slice(0, -1).join('/') || '/';
+            const dirRes = ensureDirRecursive(nextFs, parent, false);
+            if (!dirRes.error) {
+              nextFs = dirRes.fs;
+              const existing = nextFs[f.path];
+              nextFs = writeNodeInMemory(nextFs, f.path, {
+                name: f.name,
+                type: 'file',
+                content: f.content,
+                parentPath: parent,
+                path: f.path,
+                size: f.content.length,
+                createdAt: existing?.createdAt || f.updatedAt,
+                modifiedAt: f.updatedAt
+              });
+            }
+          }
+          latestFsRef.current = nextFs;
+          setFs(nextFs);
+          savePersistedFS(nextFs);
+        }
+
+        setCloudWatchlist(snap.watchlist);
+        setCloudCounts({
+          favorites: Math.max(snap.favorites.length, mergedFavs.length),
+          seeds: Math.max(snap.seeds.length, mergedSeeds.length),
+          files: snap.files.length,
+          watchlist: snap.watchlist.length
+        });
+      } finally {
+        suppressingLocalSyncEventsRef.current = false;
+      }
+
+      cloudHydratedUidRef.current = user.uid;
+      setLastSyncedAt(new Date().toLocaleTimeString());
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Failed to sync workspace from cloud.');
+    } finally {
+      setCloudSyncing(false);
+    }
+  }, []);
+
+  // Hydrate cloud workspace once auth readiness & user identity are confirmed
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    if (cloudHydratedUidRef.current === firebaseUser.uid) return;
+    void pullWorkspaceFromCloud(firebaseUser);
+  }, [authReady, firebaseUser, pullWorkspaceFromCloud]);
+
+  // Debounced preference sync (>= 1.5s) only after initial hydration
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    if (cloudHydratedUidRef.current !== firebaseUser.uid) return;
+    const uid = firebaseUser.uid;
+    const timer = window.setTimeout(() => {
+      void saveCloudWorkspacePrefs(uid, {
+        themeId: theme.id,
+        fontSize,
+        cwd,
+        installedPackages
+      })
+        .then(() => setLastSyncedAt(new Date().toLocaleTimeString()))
+        .catch((err) =>
+          setCloudError(err instanceof Error ? err.message : 'Preference sync failed.')
+        );
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [authReady, firebaseUser, theme.id, fontSize, cwd, installedPackages]);
+
+  // Sync favorite command & seed vault mutations cleanly without redundant writes
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    const uid = firebaseUser.uid;
+
+    const handleFavEvent = (ev: Event) => {
+      if (suppressingLocalSyncEventsRef.current || cloudHydratedUidRef.current !== uid) return;
+      const items = ((ev as CustomEvent<FavoriteCommand[]>).detail || []) as FavoriteCommand[];
+      const nextIds = new Set(items.map((i) => i.id));
+      for (const prevId of Array.from(syncedFavMapRef.current.keys())) {
+        if (!nextIds.has(prevId)) {
+          syncedFavMapRef.current.delete(prevId);
+          void deleteFavoriteFromCloud(uid, prevId).catch(() => {});
+        }
+      }
+      for (const item of items.slice(0, 30)) {
+        const sig = `${item.name}|${item.command}|${item.category}`;
+        if (syncedFavMapRef.current.get(item.id) !== sig) {
+          syncedFavMapRef.current.set(item.id, sig);
+          void syncFavoriteToCloud(uid, item).catch(() => {});
+        }
+      }
+      setCloudCounts((prev) => ({ ...prev, favorites: items.length }));
+    };
+
+    const handleSeedEvent = (ev: Event) => {
+      if (suppressingLocalSyncEventsRef.current || cloudHydratedUidRef.current !== uid) return;
+      const items = ((ev as CustomEvent<SavedSeedEntry[]>).detail || []) as SavedSeedEntry[];
+      const nextIds = new Set(items.map((i) => i.id));
+      for (const prevId of Array.from(syncedSeedMapRef.current.keys())) {
+        if (!nextIds.has(prevId)) {
+          syncedSeedMapRef.current.delete(prevId);
+          void deleteSeedFromCloud(uid, prevId).catch(() => {});
+        }
+      }
+      for (const item of items.slice(0, 25)) {
+        const sig = `${item.label}|${item.updatedAt}|${item.encrypted}`;
+        if (syncedSeedMapRef.current.get(item.id) !== sig) {
+          syncedSeedMapRef.current.set(item.id, sig);
+          void syncSeedToCloud(uid, item).catch(() => {});
+        }
+      }
+      setCloudCounts((prev) => ({ ...prev, seeds: items.length }));
+    };
+
+    window.addEventListener('ish:favorites-updated', handleFavEvent);
+    window.addEventListener('ish:seed-vault-updated', handleSeedEvent);
+    return () => {
+      window.removeEventListener('ish:favorites-updated', handleFavEvent);
+      window.removeEventListener('ish:seed-vault-updated', handleSeedEvent);
+    };
+  }, [authReady, firebaseUser]);
+
+  const formatGoogleAuthError = (err: unknown): string => {
+    const code = (err as { code?: string })?.code || '';
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+    if (code === 'auth/popup-blocked' || /popup-blocked/i.test(rawMsg)) {
+      return isEmbeddedIframe()
+        ? 'Embedded preview blocked the Google popup. Open the app in a standalone tab or copy the URL below to sign in.'
+        : 'Browser blocked the Google popup. Click "Sign in via Redirect" below to sign in without popups.';
+    }
+    if (code === 'auth/popup-closed-by-user' || /popup-closed-by-user/i.test(rawMsg)) {
+      return 'Google Sign-In popup closed before completing. Try again or use Redirect / New Tab below.';
+    }
+    if (code === 'auth/cancelled-popup-request' || /cancelled-popup-request/i.test(rawMsg)) {
+      return 'Sign-in was interrupted by another popup request. Please click Sign in once.';
+    }
+    if (code === 'auth/unauthorized-domain' || /unauthorized-domain/i.test(rawMsg)) {
+      return `Domain "${typeof window !== 'undefined' ? window.location.hostname : ''}" is not authorized for OAuth popups. Try opening the main app URL in a new tab.`;
+    }
+    if (
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      /operation-not-supported/i.test(rawMsg)
+    ) {
+      return 'This embedded browser environment blocks popup authentication. Open the app in a standalone browser tab to sign in.';
+    }
+    return rawMsg || 'Google sign-in canceled or failed.';
+  };
+
+  const handleGoogleRedirectSignIn = async () => {
+    if (signingInGoogle) return;
+    setCloudError(null);
+    setSigningInGoogle(true);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setCloudError(formatGoogleAuthError(err));
+      setSigningInGoogle(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    if (signingInGoogle) return;
+    setCloudError(null);
+    setSigningInGoogle(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      const rawMsg = err instanceof Error ? err.message : String(err || '');
+      const popupBlocked =
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        /popup-blocked|operation-not-supported/i.test(rawMsg);
+
+      // In standalone browser tabs (e.g. mobile Safari), seamlessly fall back to redirect auth
+      if (popupBlocked && !isEmbeddedIframe()) {
+        try {
+          await signInWithGoogleRedirect();
+          return;
+        } catch (redirectErr) {
+          setCloudError(formatGoogleAuthError(redirectErr));
+          return;
+        }
+      }
+
+      setCloudError(formatGoogleAuthError(err));
+    } finally {
+      setSigningInGoogle(false);
+    }
+  };
+
+  const handleFirebaseSignOut = async () => {
+    setCloudError(null);
+    await signOutFirebase();
+  };
+
+  const handlePushWorkspaceNow = async () => {
+    if (!firebaseUser) return;
+    setCloudSyncing(true);
+    setCloudError(null);
+    try {
+      const favorites = loadFavoriteCommands();
+      const seeds = loadSavedSeedEntries();
+      await pushLocalWorkspaceToCloud(firebaseUser.uid, {
+        themeId: theme.id,
+        fontSize,
+        cwd,
+        installedPackages,
+        favorites,
+        seeds,
+        fs: latestFsRef.current
+      });
+      await pullWorkspaceFromCloud(firebaseUser);
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Failed to push workspace to cloud.');
+    } finally {
+      setCloudSyncing(false);
+    }
+  };
+
+  const handleAddWatchlistBookmark = async (input: {
+    address: string;
+    label: string;
+    network: string;
+  }) => {
+    if (!firebaseUser) return;
+    const saved = await saveWatchlistBookmark(firebaseUser.uid, input);
+    setCloudWatchlist((prev) => {
+      const next = [saved, ...prev.filter((w) => w.id !== saved.id)];
+      setCloudCounts((countsPrev) => ({ ...countsPrev, watchlist: next.length }));
+      return next;
+    });
+    setLastSyncedAt(new Date().toLocaleTimeString());
+  };
+
+  const handleRemoveWatchlistBookmark = async (watchId: string) => {
+    if (!firebaseUser) return;
+    await deleteWatchlistBookmark(firebaseUser.uid, watchId);
+    setCloudWatchlist((prev) => prev.filter((w) => w.id !== watchId));
+    setCloudCounts((prev) => ({ ...prev, watchlist: Math.max(0, prev.watchlist - 1) }));
+  };
+
   // Listen for open root menu, open import hub, and open-file-in-editor custom events
   useEffect(() => {
     const handleOpenRootMenu = () => setIsRootMenuOpen(true);
@@ -289,10 +690,12 @@ export default function App() {
           typeof custom.detail?.destAddress === 'string' && custom.detail.destAddress.trim()
             ? custom.detail.destAddress.trim()
             : undefined;
+        setWalletError(null);
         setWalletTransferDestPrefill(destAddress);
         setWalletModalTab(tab);
         setIsWalletModalOpen(true);
       } catch {
+        setWalletError(null);
         setWalletTransferDestPrefill(undefined);
         setWalletModalTab('connect');
         setIsWalletModalOpen(true);
@@ -334,104 +737,167 @@ export default function App() {
           : undefined;
 
       if (target.ecosystem !== 'evm') {
-        const res = await fetchLiveNativeBalance(
-          target.ecosystem,
-          target.address,
-          undefined,
-          target.chainId
-        );
-        return updateConnectedWalletState((prev) => {
-          if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
-          return {
-            ...prev,
-            balanceFormatted: res.formatted ?? prev.balanceFormatted,
-            balanceLoading: false,
-            balanceError: res.error
-          };
-        });
+        try {
+          const res = await fetchLiveNativeBalance(
+            target.ecosystem,
+            target.address,
+            undefined,
+            target.chainId
+          );
+          return updateConnectedWalletState((prev) => {
+            if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
+            return {
+              ...prev,
+              balanceFormatted: res.formatted ?? prev.balanceFormatted,
+              balanceLoading: false,
+              balanceError: res.error
+            };
+          });
+        } catch (err) {
+          return updateConnectedWalletState((prev) => {
+            if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
+            return {
+              ...prev,
+              balanceLoading: false,
+              balanceError: formatWalletError(err, 'Unable to fetch wallet balance.')
+            };
+          });
+        }
       }
 
-      const [res, chainBalances, accountBalances] = await Promise.all([
-        fetchLiveNativeBalance('evm', target.address, evmProv, target.chainId),
+      let res: Awaited<ReturnType<typeof fetchLiveNativeBalance>>;
+      try {
+        res = await fetchLiveNativeBalance('evm', target.address, evmProv, target.chainId);
+      } catch (err) {
+        res = {
+          formatted: null,
+          error: formatWalletError(err, 'Unable to fetch EVM balance.')
+        };
+      }
+
+      const immediateState = updateConnectedWalletState((prev) => {
+        if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
+        return {
+          ...prev,
+          balanceFormatted: res.formatted ?? prev.balanceFormatted,
+          balanceLoading: false,
+          balanceError: res.error
+        };
+      });
+
+      const targetChainLower = (target.chainId || '0x1').toLowerCase();
+      void Promise.all([
         scanEvmChainBalances(target.address, evmProv, target.chainId),
         target.accounts && target.accounts.length > 1
           ? scanAuthorizedEvmAccountsBalances(target.accounts, target.chainId || '0x1', evmProv)
           : Promise.resolve(undefined)
-      ]);
+      ])
+        .then(([chainBalances, accountBalances]) => {
+          updateConnectedWalletState((prev) => {
+            if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
+            let chosenChainId = prev.chainId || '0x1';
+            let chosenChainLabel = prev.chainLabel;
+            let chosenSymbol = prev.nativeSymbol;
+            let chosenFormatted = prev.balanceFormatted;
 
-      let chosenChainId = target.chainId || '0x1';
-      let chosenChainLabel = target.chainLabel;
-      let chosenSymbol = target.nativeSymbol;
-      let chosenFormatted = res.formatted;
+            // If Watch-Only address defaults to Ethereum Mainnet (0x1) with 0 balance
+            // and the user has not switched networks manually yet, auto-select the highest-balance EVM network.
+            if (
+              autoSwitchFundedWatchChain &&
+              prev.isWatchOnly &&
+              chosenChainId.toLowerCase() === targetChainLower &&
+              (!res.wei || res.wei === 0n)
+            ) {
+              const funded = pickFundedEvmChain(chainBalances);
+              if (funded) {
+                const meta = getEvmChainMeta(funded.chainId);
+                chosenChainId = meta.chainId;
+                chosenChainLabel = meta.name;
+                chosenSymbol = meta.symbol;
+                chosenFormatted = funded.balanceFormatted;
+              }
+            }
 
-      // If Watch-Only address defaults to Ethereum Mainnet (0x1) with 0 balance,
-      // auto-select the highest-balance funded EVM network so funds don't show as 0.0000.
-      if (
-        autoSwitchFundedWatchChain &&
-        target.isWatchOnly &&
-        (!res.wei || res.wei === 0n)
-      ) {
-        const funded = pickFundedEvmChain(chainBalances);
-        if (funded) {
-          const meta = getEvmChainMeta(funded.chainId);
-          chosenChainId = meta.chainId;
-          chosenChainLabel = meta.name;
-          chosenSymbol = meta.symbol;
-          chosenFormatted = funded.balanceFormatted;
-        }
-      }
+            return {
+              ...prev,
+              chainId: chosenChainId,
+              chainLabel: chosenChainLabel,
+              nativeSymbol: chosenSymbol,
+              balanceFormatted: chosenFormatted,
+              balanceLoading: false,
+              chainBalances: chainBalances.length > 0 ? chainBalances : prev.chainBalances,
+              accountBalances: accountBalances ?? prev.accountBalances
+            };
+          });
+        })
+        .catch(() => {});
 
-      return updateConnectedWalletState((prev) => {
-        if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
-        return {
-          ...prev,
-          chainId: chosenChainId,
-          chainLabel: chosenChainLabel,
-          nativeSymbol: chosenSymbol,
-          balanceFormatted: chosenFormatted ?? prev.balanceFormatted,
-          balanceLoading: false,
-          balanceError: res.error,
-          chainBalances: chainBalances.length > 0 ? chainBalances : prev.chainBalances,
-          accountBalances: accountBalances ?? prev.accountBalances
-        };
-      });
+      return immediateState;
     },
     [updateConnectedWalletState]
   );
 
-  // Restore saved Watch-Only wallet or silently re-attach already authorized MetaMask session on mount
+  // Restore saved Watch-Only wallet or silently re-attach already authorized MetaMask session on mount,
+  // and listen for late extension injection / window focus to upgrade Read-Only fallback to live signer.
   useEffect(() => {
     let cancelled = false;
+    let recheckInFlight = false;
+    const inIframe = isEmbeddedIframe();
     const saved = loadPersistedWalletConnection();
+
+    const tryAutoAttach = async (isLateRecheck: boolean) => {
+      if (cancelled || recheckInFlight) return;
+      const current = connectedWalletRef.current;
+      if (current && !current.isWatchOnly) return;
+
+      recheckInFlight = true;
+      try {
+        const targetAddr = isLateRecheck
+          ? current?.address
+          : saved?.address;
+        const requireExact = isLateRecheck
+          ? Boolean(current && current.isWatchOnly && !current.preferredLive)
+          : Boolean(saved && saved.isWatchOnly && !saved.preferredLive);
+
+        const silentMatch = await findAuthorizedEvmProviderQuietly(targetAddr, requireExact);
+        if (cancelled || !silentMatch) return;
+        setActiveRawProvider(silentMatch.rawProvider);
+        updateConnectedWalletState(silentMatch.wallet);
+        void hydrateWalletBalance(silentMatch.wallet, silentMatch.rawProvider);
+        void refreshWalletDiscovery();
+      } catch {
+        // Ignore silent reattach errors
+      } finally {
+        recheckInFlight = false;
+      }
+    };
+
     void (async () => {
-      if (saved && saved.ecosystem === 'evm' && !saved.isWatchOnly) {
-        const silentMatch = await findAuthorizedEvmProviderQuietly(saved.address);
-        if (cancelled) return;
-        if (silentMatch) {
-          activeRawProviderRef.current = silentMatch.rawProvider;
-          updateConnectedWalletState(silentMatch.wallet);
-          void hydrateWalletBalance(silentMatch.wallet, silentMatch.rawProvider);
-          return;
-        }
-      } else if (!saved) {
-        const silentMatch = await findAuthorizedEvmProviderQuietly();
-        if (cancelled) return;
-        if (silentMatch) {
-          activeRawProviderRef.current = silentMatch.rawProvider;
-          updateConnectedWalletState(silentMatch.wallet);
-          void hydrateWalletBalance(silentMatch.wallet, silentMatch.rawProvider);
-          return;
+      if (!inIframe) {
+        const wantLive = !saved || (saved.ecosystem === 'evm' && (!saved.isWatchOnly || saved.preferredLive));
+        if (wantLive || (saved && saved.ecosystem === 'evm')) {
+          const silentMatch = await findAuthorizedEvmProviderQuietly(
+            saved?.address,
+            Boolean(saved && saved.isWatchOnly && !saved.preferredLive)
+          );
+          if (cancelled) return;
+          if (silentMatch) {
+            setActiveRawProvider(silentMatch.rawProvider);
+            updateConnectedWalletState(silentMatch.wallet);
+            void hydrateWalletBalance(silentMatch.wallet, silentMatch.rawProvider);
+            return;
+          }
         }
       }
 
       if (saved && !cancelled) {
+        const wasPreferredLive = !saved.isWatchOnly || Boolean(saved.preferredLive);
         const meta = saved.ecosystem === 'evm' ? getEvmChainMeta(saved.chainId) : null;
+        const baseProviderName = saved.providerName.replace(/\s*\(Watch\)$/i, '').trim() || 'MetaMask';
         const restored: ConnectedWalletState = {
           ecosystem: saved.ecosystem,
           providerId: saved.providerId,
-          providerName: saved.isWatchOnly
-            ? saved.providerName
-            : `${saved.providerName} (Watch)`,
+          providerName: wasPreferredLive ? `${baseProviderName} (Watch)` : saved.providerName,
           address: saved.address,
           accounts: [saved.address],
           chainId: meta ? meta.chainId : saved.chainId,
@@ -440,18 +906,44 @@ export default function App() {
           balanceFormatted: null,
           balanceLoading: true,
           connectedAt: saved.connectedAt,
-          isWatchOnly: true
+          isWatchOnly: true,
+          preferredLive: wasPreferredLive
         };
-        activeRawProviderRef.current = null;
+        setActiveRawProvider(null);
         updateConnectedWalletState(restored);
-        void hydrateWalletBalance(restored, undefined, !saved.chainId || saved.chainId === '0x1');
+        void hydrateWalletBalance(
+          restored,
+          undefined,
+          Boolean(saved.isWatchOnly && (!saved.chainId || saved.chainId === '0x1'))
+        );
       }
-    })();
+    })().catch(() => {});
+
+    if (inIframe) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timerEarly = window.setTimeout(() => void tryAutoAttach(true), 650);
+    const timerLate = window.setTimeout(() => void tryAutoAttach(true), 1800);
+    const onLateProviderOrFocus = () => {
+      const current = connectedWalletRef.current;
+      if (!current || current.isWatchOnly) {
+        void tryAutoAttach(true);
+      }
+    };
+    window.addEventListener('eip6963:announceProvider', onLateProviderOrFocus);
+    window.addEventListener('focus', onLateProviderOrFocus);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timerEarly);
+      window.clearTimeout(timerLate);
+      window.removeEventListener('eip6963:announceProvider', onLateProviderOrFocus);
+      window.removeEventListener('focus', onLateProviderOrFocus);
     };
-  }, [hydrateWalletBalance, updateConnectedWalletState]);
+  }, [hydrateWalletBalance, refreshWalletDiscovery, setActiveRawProvider, updateConnectedWalletState]);
 
   // Subscribe to real EIP-1193 / Solana wallet events while connected
   useEffect(() => {
@@ -469,7 +961,7 @@ export default function App() {
           ? (accountsArg as string[]).filter(Boolean)
           : [];
         if (accounts.length === 0) {
-          activeRawProviderRef.current = null;
+          setActiveRawProvider(null);
           updateConnectedWalletState(null);
           return;
         }
@@ -508,7 +1000,7 @@ export default function App() {
       };
 
       const onDisconnect = () => {
-        activeRawProviderRef.current = null;
+        setActiveRawProvider(null);
         updateConnectedWalletState(null);
       };
 
@@ -529,7 +1021,7 @@ export default function App() {
 
     if (connectedWallet.ecosystem === 'solana') {
       const onSolDisconnect = () => {
-        activeRawProviderRef.current = null;
+        setActiveRawProvider(null);
         updateConnectedWalletState(null);
       };
       const onAccountChanged = (pkArg: unknown) => {
@@ -569,7 +1061,9 @@ export default function App() {
     connectedWallet?.providerId,
     connectedWallet?.ecosystem,
     connectedWallet?.isWatchOnly,
+    providerBindNonce,
     hydrateWalletBalance,
+    setActiveRawProvider,
     updateConnectedWalletState
   ]);
 
@@ -578,7 +1072,7 @@ export default function App() {
     setConnectingProviderId(provider.id);
     try {
       const { wallet, rawProvider } = await connectWalletProvider(provider);
-      activeRawProviderRef.current = rawProvider;
+      setActiveRawProvider(rawProvider);
       updateConnectedWalletState(wallet);
       emitTerminalValidationFeedback(
         `wallet connect --provider "${wallet.providerName}"`,
@@ -589,7 +1083,7 @@ export default function App() {
         await hydrateWalletBalance(wallet, rawProvider);
       }
     } catch (err) {
-      setWalletError(err instanceof Error ? err.message : 'Wallet authorization rejected.');
+      setWalletError(formatWalletError(err, 'Wallet authorization rejected.'));
     } finally {
       setConnectingProviderId(null);
     }
@@ -602,24 +1096,31 @@ export default function App() {
       setWalletError(created.error || 'Invalid wallet address.');
       return;
     }
-    activeRawProviderRef.current = null;
+    setActiveRawProvider(null);
     updateConnectedWalletState(created.wallet);
-    const hydrated = await hydrateWalletBalance(created.wallet, undefined, true);
-    const finalWallet = hydrated || created.wallet;
-    const balLine =
-      finalWallet.balanceFormatted !== null
-        ? `\n             Balance: ${finalWallet.balanceFormatted} ${finalWallet.nativeSymbol}`
-        : '';
-    emitTerminalValidationFeedback(
-      `wallet watch "${finalWallet.address}"`,
-      `[WATCH-ONLY] ${finalWallet.chainLabel}\n             Address: ${finalWallet.address}${balLine}`,
-      false
-    );
+    try {
+      const hydrated = await hydrateWalletBalance(created.wallet, undefined, true);
+      const finalWallet = hydrated || created.wallet;
+      const balLine =
+        finalWallet.balanceFormatted !== null
+          ? `\n             Balance: ${finalWallet.balanceFormatted} ${finalWallet.nativeSymbol}`
+          : '';
+      emitTerminalValidationFeedback(
+        `wallet watch "${finalWallet.address}"`,
+        `[WATCH-ONLY] ${finalWallet.chainLabel}\n             Address: ${finalWallet.address}${balLine}`,
+        false
+      );
+    } catch (err) {
+      updateConnectedWalletState((prev) =>
+        prev ? { ...prev, balanceLoading: false, balanceError: formatWalletError(err, 'RPC fetch failed.') } : null
+      );
+    }
   };
 
   const handleSelectConnectedAccount = async (account: string) => {
     const active = connectedWalletRef.current;
     if (!active || !account || account === active.address) return;
+    setWalletError(null);
     const updated: ConnectedWalletState = {
       ...active,
       address: account,
@@ -628,7 +1129,13 @@ export default function App() {
       lastSignature: undefined
     };
     updateConnectedWalletState(updated);
-    await hydrateWalletBalance(updated, activeRawProviderRef.current);
+    try {
+      await hydrateWalletBalance(updated, activeRawProviderRef.current);
+    } catch (err) {
+      updateConnectedWalletState((prev) =>
+        prev ? { ...prev, balanceLoading: false, balanceError: formatWalletError(err, 'Failed to refresh account balance.') } : null
+      );
+    }
   };
 
   const handleRequestMetaMaskAccounts = async () => {
@@ -651,7 +1158,8 @@ export default function App() {
       updateConnectedWalletState(updated);
       await hydrateWalletBalance(updated, activeRawProviderRef.current);
     } catch (err) {
-      setWalletError(err instanceof Error ? err.message : 'Account selection canceled.');
+      setWalletError(formatWalletError(err, 'Account selection canceled.'));
+      updateConnectedWalletState((prev) => (prev ? { ...prev, balanceLoading: false } : null));
     }
   };
 
@@ -674,7 +1182,19 @@ export default function App() {
     updateConnectedWalletState((prev) =>
       prev ? { ...prev, balanceLoading: true, balanceError: undefined } : null
     );
-    await hydrateWalletBalance(active, activeRawProviderRef.current);
+    try {
+      await hydrateWalletBalance(active, activeRawProviderRef.current);
+    } catch (err) {
+      updateConnectedWalletState((prev) =>
+        prev
+          ? {
+              ...prev,
+              balanceLoading: false,
+              balanceError: formatWalletError(err, 'Balance refresh failed.')
+            }
+          : null
+      );
+    }
   }, [hydrateWalletBalance, updateConnectedWalletState]);
 
   const handleSendNativeTransfer = async (params: {
@@ -767,14 +1287,15 @@ export default function App() {
       ].join('\n'),
       false
     );
+    void handleRefreshConnectedBalance();
     return res;
   };
 
   const handleDisconnectWallet = React.useCallback(() => {
-    activeRawProviderRef.current = null;
+    setActiveRawProvider(null);
     setWalletError(null);
     updateConnectedWalletState(null);
-  }, [updateConnectedWalletState]);
+  }, [setActiveRawProvider, updateConnectedWalletState]);
 
   const handleSwitchEvmNetwork = async (chainId: string) => {
     const active = connectedWalletRef.current;
@@ -790,12 +1311,14 @@ export default function App() {
         chainId: meta.chainId,
         chainLabel: meta.name,
         nativeSymbol: meta.symbol,
-        balanceLoading: true
+        balanceLoading: true,
+        balanceError: undefined
       };
       updateConnectedWalletState(nextWallet);
       await hydrateWalletBalance(nextWallet, activeRawProviderRef.current);
     } catch (err) {
-      setWalletError(err instanceof Error ? err.message : 'Failed to switch network.');
+      setWalletError(formatWalletError(err, 'Failed to switch network.'));
+      updateConnectedWalletState((prev) => (prev ? { ...prev, balanceLoading: false } : null));
     }
   };
 
@@ -819,7 +1342,7 @@ export default function App() {
         false
       );
     } catch (err) {
-      setWalletError(err instanceof Error ? err.message : 'Message signing declined.');
+      setWalletError(formatWalletError(err, 'Message signing declined.'));
     } finally {
       setSigningWallet(false);
     }
@@ -864,7 +1387,7 @@ export default function App() {
     setConnectingProviderId(preferred.id);
     try {
       const { wallet, rawProvider } = await connectWalletProvider(preferred);
-      activeRawProviderRef.current = rawProvider;
+      setActiveRawProvider(rawProvider);
       updateConnectedWalletState(wallet);
       const hydrated = await hydrateWalletBalance(wallet, rawProvider);
       return hydrated || wallet;
@@ -882,7 +1405,7 @@ export default function App() {
     if (created.error || !created.wallet) {
       throw new Error(created.error || 'Invalid wallet address.');
     }
-    activeRawProviderRef.current = null;
+    setActiveRawProvider(null);
     updateConnectedWalletState(created.wallet);
     const hydrated = await hydrateWalletBalance(created.wallet, undefined, true);
     return hydrated || created.wallet;
@@ -1204,6 +1727,10 @@ export default function App() {
       savePersistedFS(updatedFs);
       showEditorMessage(`Created '${path}'`);
     }
+
+    if (authReady && firebaseUser) {
+      void syncWorkspaceFileToCloud(firebaseUser.uid, path, fileName, editorContent).catch(() => {});
+    }
   };
 
   const executeVfsReset = () => {
@@ -1224,28 +1751,54 @@ export default function App() {
       onDrop={handleGlobalDrop}
     >
       {/* Header bar */}
-      <header className="flex items-center justify-between px-3 sm:px-5 py-2 border-b border-neutral-900 bg-neutral-950/80 backdrop-blur select-none gap-2 shrink-0">
-        <div className="flex items-center space-x-2.5 shrink-0">
-          <div className="bg-indigo-600 p-1.5 sm:p-2 rounded-xl text-white shadow-lg shadow-indigo-500/20 flex items-center justify-center">
-            <TermIcon size={17} className="animate-pulse" />
+      <header className="flex items-center justify-between px-3 sm:px-5 py-2 border-b border-neutral-900 bg-neutral-950/85 backdrop-blur select-none gap-2 shrink-0">
+        <div className="flex items-center space-x-2.5 shrink-0 min-w-0">
+          <div className="bg-indigo-600 p-1.5 sm:p-2 rounded-xl text-white shadow-md shadow-indigo-500/20 flex items-center justify-center shrink-0">
+            <TermIcon size={17} />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center space-x-1.5">
-              <span className="font-bold text-sm tracking-tight bg-gradient-to-r from-neutral-100 to-neutral-400 bg-clip-text text-transparent">iSH Web Terminal</span>
-              <span className="text-[10px] bg-indigo-950 text-indigo-300 font-bold px-1.5 py-0.5 rounded border border-indigo-900/30">Alpine v3.19</span>
+              <span className="font-bold text-sm tracking-tight text-neutral-100 truncate">iSH Web Terminal</span>
+              <span className="text-[10px] font-mono bg-indigo-950 text-indigo-300 font-semibold px-1.5 py-0.5 rounded border border-indigo-900/40 shrink-0">
+                {activeRootId === 'debian12' ? 'Debian 12' : activeRootId === 'alpine314' ? 'Alpine v3.14' : 'Alpine v3.19'}
+              </span>
             </div>
-            <p className="text-[10px] text-neutral-400 hidden sm:block">Offensive Security & Alpine Linux Emulator</p>
+            <p className="text-[10px] text-neutral-400 hidden md:block">Alpine Linux x86 Workspace &amp; Security Shell</p>
           </div>
         </div>
 
-        {/* Primary Action Controls & Quick Links */}
+        {/* Streamlined Primary Action Controls */}
         <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
+          {/* Cloud Account & Sync Button */}
+          <button
+            id="header-cloud-account-btn"
+            type="button"
+            onClick={() => setIsAccountModalOpen(true)}
+            className={`h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-semibold text-xs flex items-center space-x-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              firebaseUser
+                ? 'bg-sky-950/80 hover:bg-sky-900 text-sky-200 border border-sky-500/70'
+                : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 hover:border-sky-500/70'
+            }`}
+            title={
+              firebaseUser
+                ? `Signed in as ${firebaseUser.email || firebaseUser.displayName}`
+                : 'Sign in with Google for Cloud Sync & Watchlist'
+            }
+          >
+            <Cloud size={14} className={firebaseUser ? 'text-sky-400 shrink-0' : 'text-neutral-400 shrink-0'} />
+            <span className="truncate max-w-[90px] hidden sm:inline">
+              {firebaseUser
+                ? firebaseUser.displayName?.split(' ')[0] || 'Synced'
+                : 'Sign In'}
+            </span>
+          </button>
+
           {/* Connect Wallet Button */}
           <button
             id="header-connect-wallet-btn"
             type="button"
             onClick={() => openWalletModal('connect')}
-            className={`h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-bold text-xs flex items-center space-x-1.5 shadow-sm transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+            className={`h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-semibold text-xs flex items-center space-x-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               connectedWallet
                 ? 'bg-emerald-950/80 hover:bg-emerald-900 text-emerald-200 border border-emerald-500/70'
                 : 'bg-neutral-900 hover:bg-neutral-800 text-emerald-300 border border-emerald-700/60 hover:border-emerald-500'
@@ -1253,13 +1806,13 @@ export default function App() {
             title={
               connectedWallet
                 ? `Connected: ${connectedWallet.address} (${connectedWallet.chainLabel})`
-                : 'Connect EVM, Solana, or Bitcoin browser wallet'
+                : 'Connect EVM, Solana, or Bitcoin wallet'
             }
           >
             <Wallet size={14} className="text-emerald-400 shrink-0" />
             <span className="font-mono tabular-nums">
               {connectedWallet
-                ? `${shortenWalletAddress(connectedWallet.address, 5, 4)}${
+                ? `${shortenWalletAddress(connectedWallet.address, 4, 4)}${
                     connectedWallet.balanceFormatted !== null
                       ? ` · ${connectedWallet.balanceFormatted} ${connectedWallet.nativeSymbol}`
                       : ''
@@ -1273,74 +1826,49 @@ export default function App() {
             id="header-transfer-funds-btn"
             type="button"
             onClick={() => openWalletModal('transfer')}
-            className="h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-bold text-xs flex items-center space-x-1.5 shadow-sm transition-all cursor-pointer whitespace-nowrap shrink-0 bg-indigo-600/90 hover:bg-indigo-500 text-white border border-indigo-400/70"
-            title="Transfer native tokens, ERC-20 tokens, or prepare Electrum BTC sweep"
+            className="h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-semibold text-xs flex items-center space-x-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 bg-indigo-600 hover:bg-indigo-500 text-white border border-indigo-400/70"
+            title="Transfer funds via guided MetaMask workflow"
           >
             <Send size={13} className="shrink-0" />
-            <span>Transfer Funds</span>
+            <span className="hidden xs:inline">Transfer Funds</span>
           </button>
 
           {/* Quick File Import Hub Button */}
           <button
             id="header-import-btn"
             onClick={() => openImportModal('files')}
-            className="h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg text-indigo-200 bg-indigo-950/70 hover:bg-indigo-600 hover:text-white border border-indigo-600/70 hover:border-indigo-400 font-bold text-xs flex items-center space-x-1.5 shadow-sm transition-all cursor-pointer"
+            className="h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg text-indigo-200 bg-indigo-950/70 hover:bg-indigo-600 hover:text-white border border-indigo-600/70 hover:border-indigo-400 font-semibold text-xs flex items-center space-x-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             title="Import files, folders, pasted text, or raw URLs into Alpine VFS"
           >
-            <Upload size={14} className="text-indigo-300" />
-            <span className="font-bold">Import</span>
+            <Upload size={14} className="text-indigo-300 shrink-0" />
+            <span className="hidden md:inline">Import</span>
           </button>
 
-          {/* Quick Workflows Button */}
-          <button 
-            id="header-workflow-btn"
-            onClick={() => openToolsTab('workflows')}
-            className={`h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-bold text-xs flex items-center space-x-1.5 shadow-sm transition-all cursor-pointer ${
-              activeTab === 'workflows' && layoutMode !== 'terminal'
-                ? 'bg-amber-600 text-white border border-amber-400 shadow-amber-950/60'
-                : 'text-amber-300 bg-amber-950/60 hover:bg-amber-900/80 border border-amber-600/60 hover:border-amber-400'
+          {/* Quick Settings Tab Shortcut */}
+          <button
+            id="header-settings-btn"
+            type="button"
+            onClick={() => openToolsTab('settings')}
+            className={`h-8 sm:h-9 p-1.5 sm:px-2.5 rounded-lg border transition-colors text-xs flex items-center space-x-1 cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'settings' && layoutMode !== 'terminal'
+                ? 'bg-indigo-600 text-white border-indigo-400'
+                : 'text-neutral-300 hover:text-white hover:bg-neutral-900 border-neutral-800'
             }`}
-            title="Open Premade Security & Hacking Workflows"
+            title="Terminal Themes, Audio & Workspace Reset"
           >
-            <Zap size={14} className={activeTab === 'workflows' ? 'text-amber-100 fill-amber-100' : 'text-amber-400 fill-amber-400'} />
-            <span className="font-bold">Workflows</span>
+            <Settings size={14} />
+            <span className="hidden xl:inline">Settings</span>
           </button>
 
-          {/* Quick Root Menu Button */}
+          {/* Guide / Help Modal */}
           <button 
-            id="header-root-menu-btn"
-            onClick={() => setIsRootMenuOpen(true)}
-            className="h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg text-emerald-300 bg-emerald-950/70 hover:bg-emerald-900/90 border border-emerald-600/70 hover:border-emerald-400 font-bold text-xs flex items-center space-x-1.5 shadow-sm transition-all cursor-pointer"
-            title="Open Root Environment, Superuser Privileges & Filesystem Menu"
-          >
-            <Shield size={14} className="text-emerald-400" />
-            <span className="font-bold hidden xs:inline">Root Menu</span>
-          </button>
-
-          <button 
+            id="header-guide-btn"
             onClick={() => setIsHelpOpen(true)}
-            className="h-8 sm:h-9 p-1.5 sm:px-2.5 rounded-lg text-neutral-300 hover:text-white hover:bg-neutral-900 border border-neutral-800 transition-all text-xs flex items-center space-x-1 cursor-pointer"
-            title="Help / FAQ Guide"
+            className="h-8 sm:h-9 p-1.5 sm:px-2.5 rounded-lg text-neutral-300 hover:text-white hover:bg-neutral-900 border border-neutral-800 transition-colors text-xs flex items-center space-x-1 cursor-pointer whitespace-nowrap shrink-0"
+            title="User Guide & Shortcuts"
           >
             <HelpCircle size={14} />
-            <span className="hidden md:inline">Guide</span>
-          </button>
-
-          <button 
-            onClick={() => setIsAboutOpen(true)}
-            className="h-8 sm:h-9 p-1.5 sm:px-2.5 rounded-lg text-neutral-300 hover:text-white hover:bg-neutral-900 border border-neutral-800 transition-all text-xs flex items-center space-x-1 cursor-pointer"
-            title="About iSH Project"
-          >
-            <Info size={14} />
-            <span className="hidden md:inline">About</span>
-          </button>
-
-          <button 
-            onClick={() => setIsConfirmFormatOpen(true)}
-            className="h-8 sm:h-9 px-2.5 py-1 rounded-lg text-rose-400 hover:text-rose-200 hover:bg-rose-950/40 transition-all text-[11px] font-semibold border border-rose-900/60 cursor-pointer"
-            title="Format Root VFS"
-          >
-            Format
+            <span className="hidden lg:inline">Guide</span>
           </button>
         </div>
       </header>
@@ -1466,64 +1994,74 @@ export default function App() {
           }
           id="right-control-pane"
         >
-            {/* Top-Level Navigation Strip + Expand Screen Toggle */}
-            <div className="flex items-center gap-1.5 bg-neutral-900 p-1.5 rounded-xl border border-neutral-700/80 mb-2 select-none shadow-sm shrink-0">
-              <div className="grid grid-cols-4 gap-1.5 flex-1">
-                {/* 1. Workflows Tab */}
-                <button
-                  id="tab-btn-workflows"
-                  onClick={() => setActiveTab('workflows')}
-                  className={`py-2 px-1.5 rounded-lg text-xs font-bold flex flex-col sm:flex-row items-center justify-center space-y-0.5 sm:space-y-0 sm:space-x-1.5 transition-all cursor-pointer ${
-                    activeTab === 'workflows' 
-                      ? 'bg-amber-600 text-white shadow-md shadow-amber-950/60 ring-1 ring-amber-400/50' 
-                      : 'bg-neutral-950/60 text-neutral-300 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-                  }`}
-                >
-                  <Zap size={14} className={activeTab === 'workflows' ? 'text-amber-100 fill-amber-100' : 'text-amber-400'} />
-                  <span className="truncate">Workflows</span>
-                </button>
-
-                {/* 2. apk Bundles Tab */}
-                <button
-                  id="tab-btn-bundles"
-                  onClick={() => setActiveTab('bundles')}
-                  className={`py-2 px-1.5 rounded-lg text-xs font-bold flex flex-col sm:flex-row items-center justify-center space-y-0.5 sm:space-y-0 sm:space-x-1.5 transition-all cursor-pointer ${
-                    activeTab === 'bundles' 
-                      ? 'bg-rose-600 text-white shadow-md shadow-rose-950/60 ring-1 ring-rose-400/50' 
-                      : 'bg-neutral-950/60 text-neutral-300 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-                  }`}
-                >
-                  <ShieldAlert size={14} className={activeTab === 'bundles' ? 'text-white' : 'text-rose-400'} />
-                  <span className="truncate">apk Bundles</span>
-                </button>
-
-                {/* 3. File Explorer Tab */}
-                <button
-                  id="tab-btn-explorer"
-                  onClick={() => setActiveTab('explorer')}
-                  className={`py-2 px-1.5 rounded-lg text-xs font-bold flex flex-col sm:flex-row items-center justify-center space-y-0.5 sm:space-y-0 sm:space-x-1.5 transition-all cursor-pointer ${
-                    activeTab === 'explorer' 
-                      ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/30 ring-1 ring-indigo-400/50' 
-                      : 'bg-neutral-950/60 text-neutral-300 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-                  }`}
-                >
-                  <Folder size={14} className={activeTab === 'explorer' ? 'text-white' : 'text-yellow-400'} />
-                  <span className="truncate">Files {editorFile && '•'}</span>
-                </button>
-
-                {/* 4. Roots & System Tab */}
-                <button
-                  id="tab-btn-roots"
-                  onClick={() => setActiveTab('roots')}
-                  className={`py-2 px-1.5 rounded-lg text-xs font-bold flex flex-col sm:flex-row items-center justify-center space-y-0.5 sm:space-y-0 sm:space-x-1.5 transition-all cursor-pointer ${
-                    activeTab === 'roots' 
-                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-950/60 ring-1 ring-emerald-400/50' 
-                      : 'bg-neutral-950/60 text-neutral-300 hover:text-white hover:bg-neutral-800 border border-neutral-700/60'
-                  }`}
-                >
-                  <Layers size={14} className={activeTab === 'roots' ? 'text-white' : 'text-emerald-400'} />
-                  <span className="truncate">Roots & OS</span>
-                </button>
+            {/* Unified Single-Row Navigation Strip + Expand Screen Toggle */}
+            <div className="flex items-center gap-1.5 bg-neutral-900 p-1 rounded-xl border border-neutral-800 mb-2 select-none shadow-sm shrink-0">
+              <div className="flex flex-wrap items-center gap-1 flex-1 min-w-0">
+                {(
+                  [
+                    {
+                      id: 'workflows',
+                      label: 'Workflows',
+                      icon: Zap,
+                      activeClass: 'bg-amber-600 text-white border-amber-400/60',
+                      iconClass: 'text-amber-400'
+                    },
+                    {
+                      id: 'bundles',
+                      label: 'Bundles',
+                      icon: ShieldAlert,
+                      activeClass: 'bg-rose-600 text-white border-rose-400/60',
+                      iconClass: 'text-rose-400'
+                    },
+                    {
+                      id: 'explorer',
+                      label: editorFile ? 'Files •' : 'Files',
+                      icon: Folder,
+                      activeClass: 'bg-indigo-600 text-white border-indigo-400/60',
+                      iconClass: 'text-yellow-400'
+                    },
+                    {
+                      id: 'metrics',
+                      label: 'Packages',
+                      icon: Package,
+                      activeClass: 'bg-indigo-600 text-white border-indigo-400/60',
+                      iconClass: 'text-indigo-400'
+                    },
+                    {
+                      id: 'roots',
+                      label: 'System',
+                      icon: Layers,
+                      activeClass: 'bg-emerald-600 text-white border-emerald-400/60',
+                      iconClass: 'text-emerald-400'
+                    },
+                    {
+                      id: 'settings',
+                      label: 'Settings',
+                      icon: Settings,
+                      activeClass: 'bg-neutral-700 text-white border-neutral-500/60',
+                      iconClass: 'text-neutral-300'
+                    }
+                  ] as const
+                ).map((tab) => {
+                  const Icon = tab.icon;
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      id={`tab-btn-${tab.id}`}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`flex-1 min-w-[82px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap border ${
+                        isActive
+                          ? `${tab.activeClass} shadow-sm`
+                          : 'bg-neutral-950/60 text-neutral-300 hover:text-white hover:bg-neutral-800 border-neutral-800'
+                      }`}
+                    >
+                      <Icon size={13} className={isActive ? 'text-white shrink-0' : `${tab.iconClass} shrink-0`} />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
               </div>
 
               {/* Expand / Split Toggle for Right Tools Panel */}
@@ -1531,14 +2069,14 @@ export default function App() {
                 type="button"
                 id="right-pane-maximize-btn"
                 onClick={() => setLayoutMode(prev => prev === 'tools' ? 'split' : 'tools')}
-                className={`p-2 rounded-lg border text-xs font-bold flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                className={`p-1.5 rounded-lg border text-xs font-semibold flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
                   layoutMode === 'tools'
                     ? 'bg-indigo-600 text-white border-indigo-400'
-                    : 'bg-neutral-950 text-neutral-300 hover:text-white hover:bg-neutral-800 border-neutral-700/70'
+                    : 'bg-neutral-950 text-neutral-300 hover:text-white hover:bg-neutral-800 border-neutral-800'
                 }`}
                 title={layoutMode === 'tools' ? 'Restore Split View' : 'Expand Tools & Files Full Screen'}
               >
-                {layoutMode === 'tools' ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+                {layoutMode === 'tools' ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
               </button>
             </div>
 
@@ -1669,6 +2207,10 @@ export default function App() {
                   onExecuteCommand={handleExecuteCommand}
                   initialSubTab={activeTab}
                   onSubTabChange={(t) => setActiveTab(t)}
+                  activeRootId={activeRootId}
+                  onRootChange={setActiveRootId}
+                  onRequestFormatVfs={() => setIsConfirmFormatOpen(true)}
+                  onOpenAbout={() => setIsAboutOpen(true)}
                   systemMetrics={systemMetrics}
                   connectedWallet={connectedWallet}
                   onOpenWalletModal={() => openWalletModal('connect')}
@@ -1681,37 +2223,35 @@ export default function App() {
       </main>
 
       {/* Bottom Status & Quick Action Bar */}
-      <footer className="border-t border-neutral-800 bg-neutral-950 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-neutral-200 select-none shrink-0 shadow-lg" id="app-bottom-bar">
+      <footer className="border-t border-neutral-800 bg-neutral-950 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-200 select-none shrink-0" id="app-bottom-bar">
         {/* Left: Environment, CWD & Live CPU/Memory Telemetry */}
-        <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 font-mono">
+        <div className="flex flex-wrap items-center gap-2 font-mono">
           <button 
             onClick={() => setIsRootMenuOpen(true)}
-            className="flex items-center space-x-1.5 text-neutral-200 hover:text-emerald-300 bg-neutral-900/80 hover:bg-neutral-900 px-2.5 py-1 rounded-lg border border-neutral-800 hover:border-emerald-600/60 transition-all cursor-pointer"
-            title="Click to open Root Menu & Environment Switcher"
+            className="flex items-center space-x-1.5 text-neutral-200 hover:text-emerald-300 bg-neutral-900/80 hover:bg-neutral-900 px-2.5 py-1 rounded-lg border border-neutral-800 hover:border-emerald-600/60 transition-colors cursor-pointer"
+            title="Open Root Menu & Environment Switcher"
           >
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="font-bold text-emerald-400 text-xs sm:text-sm">ish-alpine</span>
-            <span className="text-neutral-400 font-medium text-xs">v3.19</span>
+            <span className="w-2 h-2 rounded-full bg-emerald-400" />
+            <span className="font-bold text-emerald-400 text-xs">
+              {activeRootId === 'debian12' ? 'ish-debian' : 'ish-alpine'}
+            </span>
+            <span className="text-neutral-400 font-medium text-[11px]">
+              {activeRootId === 'debian12' ? 'v12' : activeRootId === 'alpine314' ? 'v3.14' : 'v3.19'}
+            </span>
           </button>
-
-          <span className="text-neutral-700">|</span>
 
           <button 
             onClick={() => setIsRootMenuOpen(true)}
-            className="flex items-center space-x-1.5 text-neutral-200 hover:text-blue-300 bg-neutral-900/80 hover:bg-neutral-900 px-2.5 py-1 rounded-lg border border-neutral-800 hover:border-blue-600/60 transition-all cursor-pointer"
-            title="Click to change active directory or manage rootfs"
+            className="flex items-center space-x-1 text-neutral-200 hover:text-blue-300 bg-neutral-900/80 hover:bg-neutral-900 px-2.5 py-1 rounded-lg border border-neutral-800 hover:border-blue-600/60 transition-colors cursor-pointer"
+            title="Change active directory or manage rootfs"
           >
-            <span className="text-neutral-400 font-sans text-xs">cwd:</span>
-            <span className="text-blue-400 font-bold text-xs sm:text-sm truncate max-w-[100px] sm:max-w-none">{cwd}</span>
+            <span className="text-neutral-400 font-sans text-[11px]">cwd:</span>
+            <span className="text-blue-400 font-bold text-xs truncate max-w-[110px] sm:max-w-none">{cwd}</span>
           </button>
 
-          <span className="text-neutral-700 hidden md:inline">|</span>
-
-          <span className="hidden md:inline text-neutral-300 font-bold bg-neutral-900 border border-neutral-700 px-2.5 py-1 rounded text-xs tabular-nums">
+          <span className="hidden md:inline text-neutral-300 font-semibold bg-neutral-900 border border-neutral-800 px-2 py-1 rounded-lg text-[11px] tabular-nums">
             {installedPackages.length} pkgs
           </span>
-
-          <span className="text-neutral-700 hidden sm:inline">|</span>
 
           <FooterSystemMonitor
             metrics={systemMetrics}
@@ -1720,95 +2260,82 @@ export default function App() {
           />
         </div>
 
-        {/* Center: Keyboard Shortcuts Legend */}
-        <div className="hidden 2xl:flex items-center space-x-2.5 text-xs text-neutral-300 font-medium">
-          <span className="text-neutral-500">Shortcuts:</span>
+        {/* Center: Keyboard Shortcuts Legend (Wide Desktop) */}
+        <div className="hidden 2xl:flex items-center space-x-2.5 text-[11px] text-neutral-400 font-medium">
           <span className="flex items-center space-x-1">
-            <kbd className="bg-neutral-800 text-white font-mono font-bold px-1.5 py-0.5 rounded border border-neutral-600 text-[11px]">↑ / ↓</kbd>
+            <kbd className="bg-neutral-900 text-neutral-200 font-mono font-semibold px-1.5 py-0.5 rounded border border-neutral-700">↑/↓</kbd>
             <span>History</span>
           </span>
           <span className="flex items-center space-x-1">
-            <kbd className="bg-neutral-800 text-white font-mono font-bold px-1.5 py-0.5 rounded border border-neutral-600 text-[11px]">Tab</kbd>
+            <kbd className="bg-neutral-900 text-neutral-200 font-mono font-semibold px-1.5 py-0.5 rounded border border-neutral-700">Tab</kbd>
             <span>Complete</span>
           </span>
           <span className="flex items-center space-x-1">
-            <kbd className="bg-neutral-800 text-white font-mono font-bold px-1.5 py-0.5 rounded border border-neutral-600 text-[11px]">Ctrl+C</kbd>
-            <span>Cancel</span>
+            <kbd className="bg-neutral-900 text-neutral-200 font-mono font-semibold px-1.5 py-0.5 rounded border border-neutral-700">Ctrl+R</kbd>
+            <span>Search</span>
           </span>
         </div>
 
         {/* Right: Quick Action Triggers */}
-        <div className="flex items-center space-x-1.5 sm:space-x-2">
-          {/* Quick Full-Screen Terminal Toggle on Desktop/Tablet */}
+        <div className="flex items-center space-x-1.5">
           <button
             id="bottom-bar-expand-terminal-btn"
             onClick={() => setLayoutMode(prev => prev === 'terminal' ? 'split' : 'terminal')}
-            className={`hidden sm:flex h-9 px-3 py-1.5 rounded-lg border font-bold text-xs sm:text-sm transition-all cursor-pointer items-center space-x-1.5 shadow-sm active:scale-95 ${
+            className={`hidden sm:flex h-8 px-2.5 rounded-lg border font-semibold text-xs transition-colors cursor-pointer items-center space-x-1.5 ${
               layoutMode === 'terminal'
                 ? 'bg-indigo-600 text-white border-indigo-400'
-                : 'bg-neutral-900 hover:bg-neutral-800 text-indigo-300 hover:text-white border-indigo-700/60'
+                : 'bg-neutral-900 hover:bg-neutral-800 text-indigo-300 hover:text-white border-neutral-800'
             }`}
-            title={layoutMode === 'terminal' ? 'Restore Split View' : 'Maximize Terminal Results Screen'}
+            title={layoutMode === 'terminal' ? 'Restore Split View' : 'Maximize Terminal Screen'}
           >
-            {layoutMode === 'terminal' ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            {layoutMode === 'terminal' ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             <span>{layoutMode === 'terminal' ? 'Split Screen' : 'Big Screen'}</span>
           </button>
 
-          {/* Direct Workflow button in bottom status bar */}
           <button
             id="bottom-bar-workflows-btn"
             onClick={() => openToolsTab('workflows')}
-            className={`h-9 px-3 py-1.5 rounded-lg border font-bold text-xs sm:text-sm transition-all cursor-pointer flex items-center space-x-1.5 shadow-sm active:scale-95 ${
+            className={`h-8 px-2.5 rounded-lg border font-semibold text-xs transition-colors cursor-pointer flex items-center space-x-1.5 ${
               activeTab === 'workflows' && layoutMode !== 'terminal'
                 ? 'bg-amber-600 text-white border-amber-400'
-                : 'bg-amber-950/80 hover:bg-amber-900 text-amber-200 hover:text-white border-amber-600/80 hover:border-amber-400'
+                : 'bg-neutral-900 hover:bg-neutral-800 text-amber-300 border-neutral-800'
             }`}
-            title="Open Hacking, Crypto & Forensics Workflows"
+            title="Open Security & Crypto Workflows"
           >
-            <Zap size={14} className="text-amber-400 fill-amber-400" />
+            <Zap size={13} className="text-amber-400" />
             <span>Workflows</span>
           </button>
 
-          {/* Direct Root Menu button in bottom status bar */}
           <button
             id="bottom-bar-root-menu-btn"
             onClick={() => setIsRootMenuOpen(true)}
-            className="h-9 px-3 py-1.5 rounded-lg bg-emerald-950/80 hover:bg-emerald-900 text-emerald-200 hover:text-white border border-emerald-600/80 hover:border-emerald-400 font-bold text-xs sm:text-sm transition-colors cursor-pointer flex items-center space-x-1.5 shadow-sm active:scale-95"
-            title="Open Root Environment & Privilege Menu"
+            className="h-8 px-2.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-emerald-300 hover:text-white border border-neutral-800 font-semibold text-xs transition-colors cursor-pointer flex items-center space-x-1.5"
+            title="Open Root Environment & Privileges Menu"
           >
-            <Shield size={14} className="text-emerald-400" />
+            <Shield size={13} className="text-emerald-400" />
             <span className="hidden sm:inline">Root</span>
           </button>
 
-          {/* Programmatic Clear Buffer button */}
           <button
             id="btn-clear-terminal-buffer"
             onClick={handleClearTerminalBuffer}
-            className={`h-9 px-3 py-1.5 rounded-lg border font-bold text-xs sm:text-sm transition-all cursor-pointer flex items-center space-x-1.5 shadow-sm active:scale-95 ${
+            className={`h-8 px-2.5 rounded-lg border font-semibold text-xs transition-colors cursor-pointer flex items-center space-x-1.5 ${
               justCleared 
-                ? 'bg-emerald-950 text-emerald-300 border-emerald-500 shadow-emerald-900/30' 
-                : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-200 hover:text-white border-neutral-700 hover:border-neutral-500'
+                ? 'bg-emerald-950 text-emerald-300 border-emerald-500' 
+                : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border-neutral-800'
             }`}
-            title="Programmatically clears terminal output buffer without typing 'clear'"
+            title="Clear terminal screen"
           >
-            <Trash2 size={14} className={justCleared ? 'text-emerald-400' : 'text-rose-400'} />
+            <Trash2 size={13} className={justCleared ? 'text-emerald-400' : 'text-rose-400'} />
             <span className="hidden xs:inline">{justCleared ? 'Cleared!' : 'Clear'}</span>
           </button>
 
           <button
             onClick={() => handleExecuteCommand('help')}
-            className="h-9 px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-100 hover:text-white border border-neutral-700 font-bold text-xs sm:text-sm transition-colors cursor-pointer shadow-sm flex items-center"
-            title="Runs 'help' in terminal"
+            className="h-8 px-2.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-neutral-200 hover:text-white border border-neutral-800 font-mono font-semibold text-xs transition-colors cursor-pointer flex items-center"
+            title="Run 'help' in terminal"
           >
             $ help
-          </button>
-
-          <button
-            onClick={() => setIsHelpOpen(true)}
-            className="h-9 px-3 py-1.5 rounded-lg bg-indigo-950 hover:bg-indigo-900 text-indigo-200 hover:text-white border border-indigo-700/80 font-bold text-xs sm:text-sm transition-colors cursor-pointer flex items-center space-x-1 shadow-sm"
-          >
-            <HelpCircle size={14} />
-            <span className="hidden sm:inline">Guide</span>
           </button>
         </div>
       </footer>
@@ -1816,11 +2343,15 @@ export default function App() {
       {/* Root Menu & Environment Switcher Modal */}
       <AnimatePresence>
         {isRootMenuOpen && (
-          <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+            onClick={() => setIsRootMenuOpen(false)}
+          >
             <motion.div 
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
               className="bg-neutral-900 border border-neutral-700 rounded-2xl p-5 sm:p-6 max-w-2xl w-full max-h-[90vh] overflow-y-auto space-y-4 shadow-2xl"
               id="root-menu-modal"
             >
@@ -1849,7 +2380,13 @@ export default function App() {
                       <span className="font-bold text-sm text-emerald-300">root (uid: 0, gid: 0)</span>
                       <span className="text-[10px] bg-emerald-900/80 text-emerald-200 font-bold px-1.5 py-0.5 rounded border border-emerald-600/40">SUPERUSER</span>
                     </div>
-                    <p className="text-[11px] text-neutral-400 font-mono mt-0.5">Alpine Linux v3.19 | Shell: /bin/sh (busybox ash)</p>
+                    <p className="text-[11px] text-neutral-400 font-mono mt-0.5">
+                      {activeRootId === 'debian12'
+                        ? 'Debian 12 Bookworm | Shell: /bin/sh (dash/ash)'
+                        : activeRootId === 'alpine314'
+                        ? 'Alpine Linux v3.14 | Shell: /bin/sh (busybox ash)'
+                        : 'Alpine Linux v3.19 | Shell: /bin/sh (busybox ash)'}
+                    </p>
                   </div>
                 </div>
                 <button
@@ -1914,33 +2451,84 @@ export default function App() {
                 </div>
                 <div className="space-y-2">
                   {[
-                    { id: 'alpine319', name: 'Alpine Linux 3.19.1', desc: 'Default minimal base with busybox & apk' },
-                    { id: 'alpine314', name: 'Alpine Linux 3.14.8', desc: 'Legacy compatible Alpine userland' },
-                    { id: 'debian12', name: 'Debian 12 Bookworm', desc: 'Emulated Debian minimal userland' }
+                    { id: 'alpine319' as const, name: 'Alpine Linux 3.19.1', desc: 'Default minimal base with busybox & apk' },
+                    { id: 'alpine314' as const, name: 'Alpine Linux 3.14.8', desc: 'Legacy compatible Alpine userland' },
+                    { id: 'debian12' as const, name: 'Debian 12 Bookworm', desc: 'Emulated Debian minimal userland' }
                   ].map(env => (
                     <div 
                       key={env.id}
-                      className="flex items-center justify-between p-2.5 rounded-xl bg-neutral-950 border border-neutral-800 hover:border-neutral-700 text-xs"
+                      className={`flex items-center justify-between p-2.5 rounded-xl bg-neutral-950 border text-xs ${
+                        activeRootId === env.id ? 'border-emerald-500/70' : 'border-neutral-800 hover:border-neutral-700'
+                      }`}
                     >
                       <div>
-                        <div className="font-semibold text-neutral-200">{env.name}</div>
+                        <div className="font-semibold text-neutral-200 flex items-center gap-2">
+                          <span>{env.name}</span>
+                          {activeRootId === env.id && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/60 font-mono">
+                              ACTIVE
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-neutral-400">{env.desc}</div>
                       </div>
                       <button
                         onClick={() => {
-                          handleExecuteCommand(`echo "Switching active rootfs to ${env.name}..." && clear`);
-                          setTimeout(() => {
-                            if (env.id === 'debian12') {
-                              handleExecuteCommand('echo "Welcome to Debian 12 inside iSH!" && uname -a');
-                            } else {
-                              handleExecuteCommand(`echo "Booted into ${env.name}" && neofetch`);
-                            }
-                          }, 300);
+                          setActiveRootId(env.id);
+                          const nowIso = new Date().toISOString();
+                          const releaseText =
+                            env.id === 'debian12'
+                              ? 'Debian GNU/Linux 12 (bookworm)\n'
+                              : env.id === 'alpine314'
+                              ? '3.14.8\n'
+                              : '3.19.1\n';
+                          const hostText = env.id === 'debian12' ? 'ish-debian\n' : 'ish-alpine\n';
+                          setFs((prev) => {
+                            const updatedFs = {
+                              ...prev,
+                              '/etc/alpine-release': {
+                                ...(prev['/etc/alpine-release'] || {
+                                  name: 'alpine-release',
+                                  type: 'file' as const,
+                                  parentPath: '/etc',
+                                  path: '/etc/alpine-release',
+                                  createdAt: nowIso
+                                }),
+                                content: releaseText,
+                                size: releaseText.length,
+                                modifiedAt: nowIso
+                              },
+                              '/etc/hostname': {
+                                ...(prev['/etc/hostname'] || {
+                                  name: 'hostname',
+                                  type: 'file' as const,
+                                  parentPath: '/etc',
+                                  path: '/etc/hostname',
+                                  createdAt: nowIso
+                                }),
+                                content: hostText,
+                                size: hostText.length,
+                                modifiedAt: nowIso
+                              }
+                            };
+                            latestFsRef.current = updatedFs;
+                            savePersistedFS(updatedFs);
+                            return updatedFs;
+                          });
+                          handleExecuteCommand(
+                            env.id === 'debian12'
+                              ? 'echo "Switched active rootfs to Debian 12 Bookworm (files preserved)" && uname -a'
+                              : `echo "Switched active rootfs to ${env.name} (files preserved)" && cat /etc/alpine-release`
+                          );
                           setIsRootMenuOpen(false);
                         }}
-                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-colors shrink-0 ml-2 cursor-pointer"
+                        className={`px-3 py-1.5 rounded-lg font-semibold text-xs transition-colors shrink-0 ml-2 cursor-pointer ${
+                          activeRootId === env.id
+                            ? 'bg-emerald-900/70 hover:bg-emerald-800 text-emerald-100 border border-emerald-600/60'
+                            : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                        }`}
                       >
-                        Boot Root
+                        {activeRootId === env.id ? 'Reboot OS' : 'Boot Root'}
                       </button>
                     </div>
                   ))}
@@ -2002,11 +2590,15 @@ export default function App() {
       {/* Non-blocking Format Confirmation Modal */}
       <AnimatePresence>
         {isConfirmFormatOpen && (
-          <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div
+            className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+            onClick={() => setIsConfirmFormatOpen(false)}
+          >
             <motion.div
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
               className="bg-neutral-900 border border-rose-800/60 rounded-2xl p-5 max-w-md w-full space-y-4 shadow-2xl"
               id="confirm-format-modal"
             >
@@ -2039,11 +2631,15 @@ export default function App() {
       {/* Guide Help Modal */}
       <AnimatePresence>
         {isHelpOpen && (
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+            onClick={() => setIsHelpOpen(false)}
+          >
             <motion.div 
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
               className="bg-neutral-900 border border-neutral-800 rounded-2xl p-6 max-w-2xl w-full max-h-[85vh] overflow-y-auto space-y-4 shadow-2xl"
               id="help-guide-modal"
             >
@@ -2107,7 +2703,18 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-neutral-800 flex justify-end">
+              <div className="pt-3 border-t border-neutral-800 flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsHelpOpen(false);
+                    setIsAboutOpen(true);
+                  }}
+                  className="text-xs text-neutral-400 hover:text-neutral-200 flex items-center space-x-1.5 cursor-pointer"
+                >
+                  <Info size={14} />
+                  <span>About iSH Project</span>
+                </button>
                 <button 
                   onClick={() => setIsHelpOpen(false)}
                   className="bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs px-4 py-2 rounded-lg cursor-pointer"
@@ -2123,11 +2730,15 @@ export default function App() {
       {/* About iSH Modal */}
       <AnimatePresence>
         {isAboutOpen && (
-          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+            onClick={() => setIsAboutOpen(false)}
+          >
             <motion.div 
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
               className="bg-neutral-900 border border-neutral-800 rounded-2xl p-6 max-w-lg w-full space-y-4 shadow-2xl text-center flex flex-col items-center"
               id="about-ish-modal"
             >
@@ -2336,6 +2947,29 @@ export default function App() {
         fs={fs}
         setFs={setFs}
         onOpenVfsFile={handleOpenFileInEditor}
+      />
+
+      {/* Firebase Google Account & Cloud Sync Modal */}
+      <FirebaseAccountModal
+        isOpen={isAccountModalOpen}
+        onClose={() => setIsAccountModalOpen(false)}
+        user={firebaseUser}
+        authReady={authReady}
+        signingIn={signingInGoogle}
+        syncing={cloudSyncing}
+        lastSyncedAt={lastSyncedAt}
+        cloudError={cloudError}
+        counts={cloudCounts}
+        watchlist={cloudWatchlist}
+        activeWalletAddress={connectedWallet?.address}
+        onSignInGoogle={handleGoogleSignIn}
+        onSignInGoogleRedirect={handleGoogleRedirectSignIn}
+        onSignOut={handleFirebaseSignOut}
+        onSyncNow={handlePushWorkspaceNow}
+        onPullCloud={() => (firebaseUser ? pullWorkspaceFromCloud(firebaseUser) : Promise.resolve())}
+        onAddWatchlist={handleAddWatchlistBookmark}
+        onRemoveWatchlist={handleRemoveWatchlistBookmark}
+        onRunCommand={handleExecuteCommand}
       />
     </div>
   );

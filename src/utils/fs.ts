@@ -59,20 +59,60 @@ const INITIAL_FS: VFileSystem = {
   '/bin': {
     name: 'bin',
     type: 'dir',
-    children: ['sh', 'ash', 'ls', 'cat', 'echo', 'mkdir', 'rm', 'pwd', 'clear', 'apk', 'neofetch', 'htop', 'ping', 'curl', 'uname', 'uptime', 'whoami', 'vi', 'nano', 'help'],
+    children: ['sh', 'ash', 'busybox', 'ls', 'cat', 'head', 'tail', 'wc', 'sort', 'uniq', 'grep', 'strings', 'echo', 'mkdir', 'rm', 'pwd', 'clear', 'apk', 'neofetch', 'htop', 'ping', 'curl', 'uname', 'uptime', 'whoami', 'vi', 'nano', 'help'],
     parentPath: '/',
     path: '/bin',
     size: 0,
     createdAt: new Date().toISOString(),
     modifiedAt: new Date().toISOString()
   },
+  '/bin/busybox': {
+    name: 'busybox',
+    type: 'file',
+    content: `BusyBox v1.36.1 (2023-11-07 18:53:09 UTC) multi-call binary.
+Usage: busybox [function [arguments]...]
+   or: busybox --list[-full]
+   or: busybox --install [-s] [DIR]
+   or: function [arguments]...
+
+Currently defined functions:
+	ash, cat, chmod, chown, cp, cut, date, dd, df, dmesg, echo,
+	egrep, env, fgrep, find, free, grep, gzip, head, hostname,
+	id, kill, killall, ln, ls, md5sum, mkdir, mknod, mktemp,
+	more, mount, mv, netstat, nslookup, pidof, ping, ps, pwd,
+	rm, rmdir, sed, sh, sha256sum, sleep, sort, strings, sync,
+	tail, tar, tee, test, time, top, touch, tr, true, uname,
+	uniq, uptime, vi, watch, wc, wget, which, whoami, xargs, zcat
+`,
+    parentPath: '/bin',
+    path: '/bin/busybox',
+    size: 894520,
+    createdAt: new Date().toISOString(),
+    modifiedAt: new Date().toISOString()
+  },
   '/etc': {
     name: 'etc',
     type: 'dir',
-    children: ['alpine-release', 'hostname', 'hosts', 'resolv.conf', 'apk'],
+    children: ['alpine-release', 'os-release', 'hostname', 'hosts', 'resolv.conf', 'apk'],
     parentPath: '/',
     path: '/etc',
     size: 0,
+    createdAt: new Date().toISOString(),
+    modifiedAt: new Date().toISOString()
+  },
+  '/etc/os-release': {
+    name: 'os-release',
+    type: 'file',
+    content: `NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.19.1
+PRETTY_NAME="Alpine Linux v3.19.1"
+HOME_URL="https://alpinelinux.org/"
+BUG_REPORT_URL="https://gitlab.alpinelinux.org/alpine/aports/-/issues"
+`,
+    parentPath: '/etc',
+    path: '/etc/os-release',
+    size: 172,
     createdAt: new Date().toISOString(),
     modifiedAt: new Date().toISOString()
   },
@@ -342,9 +382,21 @@ const STORAGE_KEY = 'ish_web_vfs';
 
 export function getPersistedFS(): VFileSystem {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved) {
-      return JSON.parse(saved);
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (!parsed['/etc/alpine-release']) {
+          parsed['/etc/alpine-release'] = INITIAL_FS['/etc/alpine-release'];
+        }
+        if (!parsed['/etc/os-release']) {
+          parsed['/etc/os-release'] = INITIAL_FS['/etc/os-release'];
+        }
+        if (!parsed['/bin/busybox']) {
+          parsed['/bin/busybox'] = INITIAL_FS['/bin/busybox'];
+        }
+        return parsed;
+      }
     }
   } catch (e) {
     console.error('Failed to parse VFS from local storage', e);
@@ -354,7 +406,9 @@ export function getPersistedFS(): VFileSystem {
 
 export function savePersistedFS(fs: VFileSystem): { ok: boolean; error?: string } {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(fs));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(fs));
+    }
     return { ok: true };
   } catch (e) {
     console.error('Failed to save VFS to local storage', e);

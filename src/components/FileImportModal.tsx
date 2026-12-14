@@ -100,6 +100,15 @@ export default function FileImportModal({
     }
   }, [isOpen, cwd, initialTab]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const normalizedDestDir = resolveAbsolutePath('/', destDir || cwd || '/home/root');

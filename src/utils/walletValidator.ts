@@ -51,6 +51,18 @@ export function validateWalletAddress(rawAddress: string): WalletValidationResul
     };
   }
 
+  if (address.includes('...') || address.includes('…')) {
+    return {
+      valid: false,
+      address,
+      network: /^0x/i.test(address) ? 'ethereum' : 'unknown',
+      networkLabel: /^0x/i.test(address) ? 'Ethereum / EVM' : 'Shortened Preview',
+      format: 'Truncated Preview',
+      reason:
+        'This looks like a shortened preview address (...). Open your wallet and use the Copy Address button to paste the full address.'
+    };
+  }
+
   // 1. Ethereum / EVM (0x + 40 hex chars)
   if (/^0x/i.test(address)) {
     if (address.startsWith('0X')) {

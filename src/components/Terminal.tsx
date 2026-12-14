@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { HistoryItem, TerminalTheme, VFileSystem, Process } from '../types';
-import { parseAndExecuteCommand, generateProcesses } from '../utils/shell';
+import { parseAndExecuteCommand, generateProcesses, preprocessCommandString } from '../utils/shell';
 import { createFileNode, getNode, resolveAbsolutePath, savePersistedFS } from '../utils/fs';
 import { BUNDLE_ALIASES } from '../utils/bundles';
 import {
@@ -622,9 +622,45 @@ export default function Terminal({
     return () => clearInterval(interval);
   }, [replMode]);
 
+  useEffect(() => {
+    if (!expandedOutput && !isTransferModalOpen && !isLogModalOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (expandedOutput) {
+        setExpandedOutput(null);
+      } else if (isTransferModalOpen) {
+        setIsTransferModalOpen(false);
+      } else if (isLogModalOpen) {
+        setIsLogModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [expandedOutput, isTransferModalOpen, isLogModalOpen]);
+
   const runDirectCommand = (rawCmd: string, options?: { isStartup?: boolean }) => {
-    const command = rawCmd.trim();
-    if (!command) return;
+    const trimmedRaw = rawCmd.trim();
+    if (!trimmedRaw) return;
+
+    const sanitized = preprocessCommandString(rawCmd);
+    if (!sanitized) {
+      if (trimmedRaw.startsWith('#')) {
+        const displayTime = new Date().toLocaleTimeString();
+        setHistory(prev => [
+          ...prev,
+          {
+            command: trimmedRaw,
+            output: '',
+            cwd: cwdRef.current,
+            timestamp: displayTime,
+            isError: false
+          }
+        ]);
+        setInput('');
+      }
+      return;
+    }
+    const command = sanitized;
 
     notifySystemActivity(command);
 
@@ -737,50 +773,56 @@ export default function Terminal({
           setShellEnv(asyncRes.newEnv);
         }
 
-        if (!asyncRes.isError && effectiveCommand.includes('apk add')) {
+        if (!asyncRes.isError && /\bapk\b/.test(effectiveCommand)) {
           const pkgsToInstall: string[] = [];
-          const addMatches = effectiveCommand.match(/apk\s+add\s+([^&|;]+)/g);
+          const addMatches = effectiveCommand.match(/\bapk\s+(?:-[a-zA-Z0-9-]+\s+)*add\s+([^&|;]+)/g);
           if (addMatches) {
             addMatches.forEach((m) => {
-              m.trim()
-                .split(/\s+/)
-                .slice(2)
-                .filter((p) => !p.startsWith('-'))
-                .forEach((pkg) => {
-                  const lower = pkg.toLowerCase();
-                  if (BUNDLE_ALIASES[lower]) {
-                    pkgsToInstall.push(...BUNDLE_ALIASES[lower]);
-                  } else {
-                    pkgsToInstall.push(pkg);
-                  }
-                });
+              const tokens = m.trim().split(/\s+/);
+              const addIdx = tokens.indexOf('add');
+              const pkgArgs = (addIdx >= 0 ? tokens.slice(addIdx + 1) : tokens.slice(2)).filter(
+                (p) => !p.startsWith('-')
+              );
+              pkgArgs.forEach((pkg) => {
+                const lower = pkg.toLowerCase();
+                if (BUNDLE_ALIASES[lower]) {
+                  pkgsToInstall.push(...BUNDLE_ALIASES[lower]);
+                } else {
+                  pkgsToInstall.push(pkg);
+                }
+              });
             });
           }
           if (pkgsToInstall.length > 0) {
             setInstalledPackages((prev) => {
               const merged = Array.from(new Set([...prev, ...pkgsToInstall]));
               installedPackagesRef.current = merged;
+              try {
+                localStorage.setItem('ish_web_packages', JSON.stringify(merged));
+              } catch {}
               return merged;
             });
           }
-        }
 
-        if (!asyncRes.isError && effectiveCommand.includes('apk del')) {
           const pkgsToRemove = new Set<string>();
-          const delMatches = effectiveCommand.match(/apk\s+del\s+([^&|;]+)/g);
+          const delMatches = effectiveCommand.match(/\bapk\s+(?:-[a-zA-Z0-9-]+\s+)*del\s+([^&|;]+)/g);
           if (delMatches) {
             delMatches.forEach((m) => {
-              m.trim()
-                .split(/\s+/)
-                .slice(2)
-                .filter((p) => !p.startsWith('-'))
-                .forEach((pkg) => pkgsToRemove.add(pkg));
+              const tokens = m.trim().split(/\s+/);
+              const delIdx = tokens.indexOf('del');
+              const pkgArgs = (delIdx >= 0 ? tokens.slice(delIdx + 1) : tokens.slice(2)).filter(
+                (p) => !p.startsWith('-')
+              );
+              pkgArgs.forEach((pkg) => pkgsToRemove.add(pkg));
             });
           }
           if (pkgsToRemove.size > 0) {
             setInstalledPackages((prev) => {
               const filtered = prev.filter((p) => !pkgsToRemove.has(p));
               installedPackagesRef.current = filtered;
+              try {
+                localStorage.setItem('ish_web_packages', JSON.stringify(filtered));
+              } catch {}
               return filtered;
             });
           }
@@ -825,6 +867,35 @@ export default function Terminal({
         setFs(nextFsWithLog);
         savePersistedFS(nextFsWithLog);
 
+        if (asyncRes.launchRepl) {
+          setReplMode(asyncRes.launchRepl);
+          setReplHistory([]);
+          if (asyncRes.launchRepl === 'nano') {
+            const filename = asyncRes.nanoTarget || 'untitled.txt';
+            setNanoFile(filename);
+            const absPath = resolveAbsolutePath(asyncRes.newCwd || activeCwd, filename);
+            const node = getNode(nextFsWithLog, absPath);
+            if (node && node.type === 'file') {
+              setNanoContent(node.content || '');
+              setNanoStatus(`Opened '${filename}' (${node.size} bytes)`);
+            } else {
+              setNanoContent('');
+              setNanoStatus(`New File: '${filename}'`);
+            }
+          } else if (asyncRes.launchRepl === 'python') {
+            setReplHistory([
+              'Python 3.11.5 (default, Aug 24 2023, 12:23:45)',
+              '[GCC 12.2.1 20220924] on linux',
+              'Type "help", "copyright", "credits" or "license" for more information.'
+            ]);
+          } else if (asyncRes.launchRepl === 'js') {
+            setReplHistory([
+              'Welcome to iSH Node REPL (V8 v12.4.254.14-node.9)',
+              'Type ".exit" or "exit" to exit.'
+            ]);
+          }
+        }
+
         if (asyncRes.openImportModal) {
           window.dispatchEvent(
             new CustomEvent('ish:open-import-modal', { detail: asyncRes.openImportModal })
@@ -835,6 +906,38 @@ export default function Terminal({
             new CustomEvent('ish:open-file-in-editor', { detail: asyncRes.openFilePath })
           );
         }
+
+        showToast(asyncRes.isError ? 'Wallet command failed' : 'Wallet command complete');
+      }).catch((err: unknown) => {
+        playRetroCommandSound('error');
+        const message = err instanceof Error && err.message ? err.message : 'Wallet RPC or provider request failed.';
+        const displayTime = new Date().toLocaleTimeString();
+        setHistory((prev) => [
+          ...prev,
+          {
+            command,
+            output: `wallet error: ${message}`,
+            cwd: activeCwd,
+            timestamp: displayTime,
+            isError: true,
+            expandedCommand: appliedSnippets ? effectiveCommand : undefined,
+            appliedSnippets
+          }
+        ]);
+        const updatedLog = appendSessionLogEntry({
+          displayTime,
+          cwd: activeCwd,
+          command,
+          output: `wallet error: ${message}`,
+          isError: true,
+          mode: 'shell'
+        });
+        setSessionLog(updatedLog);
+        const nextFsWithLog = syncSessionLogToFs(fsRef.current, formatSessionLogText(updatedLog));
+        fsRef.current = nextFsWithLog;
+        setFs(nextFsWithLog);
+        savePersistedFS(nextFsWithLog);
+        showToast('Wallet command failed');
       });
       return;
     }
@@ -892,14 +995,18 @@ export default function Terminal({
 
     const commandForPkgSync = res.expandedCommand || command;
 
-    // Update package state if we caught "apk add" successfully (including expanded snippet macros & chains)
-    if ((commandForPkgSync.includes('apk add') && !res.isError) || sourcedAddedPkgs.length > 0) {
+    // Update package state if we caught "apk add" successfully (including flags before add, expanded snippet macros & chains)
+    if ((!res.isError && /\bapk\b/.test(commandForPkgSync)) || sourcedAddedPkgs.length > 0) {
       const pkgsToInstall: string[] = [...sourcedAddedPkgs];
-      if (commandForPkgSync.includes('apk add') && !res.isError) {
-        const addMatches = commandForPkgSync.match(/apk\s+add\s+([^&|;]+)/g);
+      if (!res.isError) {
+        const addMatches = commandForPkgSync.match(/\bapk\s+(?:-[a-zA-Z0-9-]+\s+)*add\s+([^&|;]+)/g);
         if (addMatches) {
           addMatches.forEach(match => {
-            const parts = match.trim().split(/\s+/).slice(2).filter(p => !p.startsWith('-'));
+            const tokens = match.trim().split(/\s+/);
+            const addIdx = tokens.indexOf('add');
+            const parts = (addIdx >= 0 ? tokens.slice(addIdx + 1) : tokens.slice(2)).filter(
+              p => !p.startsWith('-')
+            );
             parts.forEach(pkg => {
               const lower = pkg.toLowerCase();
               if (BUNDLE_ALIASES[lower]) {
@@ -915,18 +1022,25 @@ export default function Terminal({
         setInstalledPackages(prev => {
           const merged = Array.from(new Set([...prev, ...pkgsToInstall]));
           installedPackagesRef.current = merged;
+          try {
+            localStorage.setItem('ish_web_packages', JSON.stringify(merged));
+          } catch {}
           return merged;
         });
       }
     }
 
-    if ((commandForPkgSync.includes('apk del') && !res.isError) || sourcedRemovedPkgs.length > 0) {
+    if ((!res.isError && /\bapk\b/.test(commandForPkgSync)) || sourcedRemovedPkgs.length > 0) {
       const pkgsToRemove = new Set<string>(sourcedRemovedPkgs);
-      if (commandForPkgSync.includes('apk del') && !res.isError) {
-        const delMatches = commandForPkgSync.match(/apk\s+del\s+([^&|;]+)/g);
+      if (!res.isError) {
+        const delMatches = commandForPkgSync.match(/\bapk\s+(?:-[a-zA-Z0-9-]+\s+)*del\s+([^&|;]+)/g);
         if (delMatches) {
           delMatches.forEach(match => {
-            const parts = match.trim().split(/\s+/).slice(2).filter(p => !p.startsWith('-'));
+            const tokens = match.trim().split(/\s+/);
+            const delIdx = tokens.indexOf('del');
+            const parts = (delIdx >= 0 ? tokens.slice(delIdx + 1) : tokens.slice(2)).filter(
+              p => !p.startsWith('-')
+            );
             parts.forEach(pkg => pkgsToRemove.add(pkg));
           });
         }
@@ -935,6 +1049,9 @@ export default function Terminal({
         setInstalledPackages(prev => {
           const filtered = prev.filter(p => !pkgsToRemove.has(p));
           installedPackagesRef.current = filtered;
+          try {
+            localStorage.setItem('ish_web_packages', JSON.stringify(filtered));
+          } catch {}
           return filtered;
         });
       }
@@ -984,8 +1101,9 @@ export default function Terminal({
       if (res.launchRepl === 'nano') {
         const filename = res.nanoTarget || 'untitled.txt';
         setNanoFile(filename);
-        const absPath = resolveAbsolutePath(cwd, filename);
-        const node = getNode(fs, absPath);
+        const targetCwd = res.newCwd || activeCwd;
+        const absPath = resolveAbsolutePath(targetCwd, filename);
+        const node = getNode(nextFsWithLog, absPath);
         if (node && node.type === 'file') {
           setNanoContent(node.content || '');
           setNanoStatus(`Opened '${filename}' (${node.size} bytes)`);
@@ -1079,6 +1197,9 @@ export default function Terminal({
           zshrcResult.removedPackages.forEach(p => next.delete(p));
           const merged = Array.from(next);
           installedPackagesRef.current = merged;
+          try {
+            localStorage.setItem('ish_web_packages', JSON.stringify(merged));
+          } catch {}
           return merged;
         });
       }
@@ -1875,15 +1996,15 @@ export default function Terminal({
       style={{ fontFamily: theme.font }}
     >
       {/* Terminal Titlebar with Screen Sizing & Copy/Paste Controls */}
-      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-neutral-800/80 bg-neutral-900/90 text-neutral-300 select-none text-xs shrink-0 overflow-x-auto">
-        <div className="flex items-center space-x-2 shrink-0">
-          <div className="hidden sm:flex items-center space-x-1.5">
+      <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-neutral-800/80 bg-neutral-900/90 text-neutral-300 select-none text-xs shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+          <div className="hidden xl:flex items-center space-x-1.5 mr-0.5">
             <div className="w-2.5 h-2.5 rounded-full bg-red-500/80"></div>
             <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/80"></div>
             <div className="w-2.5 h-2.5 rounded-full bg-green-500/80"></div>
           </div>
           <span className="font-semibold text-neutral-200 whitespace-nowrap">
-            {replMode === 'nano' ? `nano ${nanoFile}` : replMode === 'htop' ? 'htop' : 'sh (busybox)'}
+            {replMode === 'nano' ? `nano ${nanoFile}` : replMode === 'htop' ? 'htop' : 'sh'}
           </span>
           <button
             type="button"
@@ -1897,7 +2018,7 @@ export default function Terminal({
           >
             <span>root@ish</span>
           </button>
-          <span className="hidden md:inline text-[11px] text-neutral-400 font-mono font-semibold bg-neutral-950 px-2 py-0.5 rounded border border-neutral-800 max-w-[140px] truncate">
+          <span className="hidden xl:inline text-[11px] text-neutral-400 font-mono font-semibold bg-neutral-950 px-2 py-0.5 rounded border border-neutral-800 max-w-[130px] truncate">
             {cwd}
           </span>
           <button
@@ -1922,7 +2043,7 @@ export default function Terminal({
             <span>
               {connectedWallet
                 ? `$WALLET:${shortenWalletAddress(connectedWallet.address, 4, 3)}`
-                : 'Link MetaMask'}
+                : 'Wallet'}
             </span>
           </button>
           {transferToast && (
@@ -1932,14 +2053,13 @@ export default function Terminal({
           )}
         </div>
 
-        {/* Right Control Strip: Copy, Paste, Transfer, Text Zoom, Keys Toggle, Expand Screen */}
-        <div className="flex items-center space-x-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-          {/* Copy & Paste Transfer Controls */}
+        {/* Right Control Strip: Copy, Paste, Import, Clipboard Hub, Log, Text Zoom, Keys Toggle, Expand Screen */}
+        <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
           <button
             type="button"
             id="terminal-titlebar-copy-btn"
             onClick={handleCopyCurrentOrLast}
-            className={`h-7 px-2.5 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 transition-all cursor-pointer border whitespace-nowrap shrink-0 ${
+            className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 transition-all cursor-pointer border whitespace-nowrap shrink-0 ${
               copiedId === 'top-copy'
                 ? 'bg-emerald-900/80 text-emerald-200 border-emerald-500'
                 : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border-neutral-600/80'
@@ -1947,18 +2067,18 @@ export default function Terminal({
             title="Copy selected text or latest command result"
           >
             {copiedId === 'top-copy' ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
-            <span>{copiedId === 'top-copy' ? 'Copied' : 'Copy'}</span>
+            <span className="hidden sm:inline">{copiedId === 'top-copy' ? 'Copied' : 'Copy'}</span>
           </button>
 
           <button
             type="button"
             id="terminal-titlebar-paste-btn"
             onClick={handlePasteAction}
-            className="h-7 px-2.5 rounded-md font-sans text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border border-neutral-600/80 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
+            className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border border-neutral-600/80 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
             title="Paste clipboard or transfer buffer data"
           >
             <Clipboard size={13} />
-            <span>Paste</span>
+            <span className="hidden sm:inline">Paste</span>
           </button>
 
           <button
@@ -1967,11 +2087,11 @@ export default function Terminal({
             onClick={() =>
               window.dispatchEvent(new CustomEvent('ish:open-import-modal', { detail: 'files' }))
             }
-            className="h-7 px-2.5 rounded-md font-sans text-xs font-semibold bg-indigo-950/80 hover:bg-indigo-700 text-indigo-200 hover:text-white border border-indigo-600/70 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
+            className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-indigo-950/80 hover:bg-indigo-700 text-indigo-200 hover:text-white border border-indigo-600/70 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
             title="Import local files, folders, pasted text, or raw URLs into VFS"
           >
             <Upload size={13} />
-            <span>Import</span>
+            <span className="hidden xl:inline">Import</span>
           </button>
 
           <button
@@ -1986,7 +2106,7 @@ export default function Terminal({
             title="Open Data Transfer & Clipboard History"
           >
             <History size={13} />
-            <span className="hidden sm:inline">Transfer</span>
+            <span className="hidden xl:inline">Clipboard</span>
           </button>
 
           {/* Session Command & Result Log (.log Export) Controls */}
@@ -1999,7 +2119,7 @@ export default function Terminal({
               title={`View full command & result log (${SESSION_LOG_VFS_PATH})`}
             >
               <ScrollText size={13} className="text-emerald-400" />
-              <span>Log</span>
+              <span className="hidden sm:inline">Log</span>
               <span className="text-[10px] font-mono tabular-nums bg-emerald-900/80 text-emerald-200 px-1 rounded">
                 {sessionLog.length}
               </span>
@@ -2008,21 +2128,21 @@ export default function Terminal({
               type="button"
               id="terminal-quick-export-log-btn"
               onClick={handleExportLogFile}
-              className="px-2 h-full border-l border-emerald-700/60 bg-emerald-900/50 hover:bg-emerald-700 text-emerald-100 font-sans text-xs font-bold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
+              className="px-1.5 h-full border-l border-emerald-700/60 bg-emerald-900/50 hover:bg-emerald-700 text-emerald-100 font-sans text-xs font-bold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
               title="Download all commands & results as a .log file"
             >
               <Download size={12} />
-              <span className="hidden md:inline">.log</span>
+              <span className="hidden xl:inline">.log</span>
             </button>
           </div>
 
           {/* Font Size Zoom */}
           {setFontSize && (
-            <div className="hidden sm:flex items-center bg-neutral-950 border border-neutral-700/80 rounded-md overflow-hidden h-7">
+            <div className="hidden md:flex items-center bg-neutral-950 border border-neutral-700/80 rounded-md overflow-hidden h-7 shrink-0">
               <button
                 type="button"
                 onClick={() => setFontSize(prev => Math.max(11, prev - 1))}
-                className="px-2 h-full hover:bg-neutral-800 text-neutral-200 font-bold text-xs cursor-pointer"
+                className="px-1.5 h-full hover:bg-neutral-800 text-neutral-200 font-bold text-xs cursor-pointer"
                 title="Decrease command result text size"
               >
                 A-
@@ -2033,7 +2153,7 @@ export default function Terminal({
               <button
                 type="button"
                 onClick={() => setFontSize(prev => Math.min(24, prev + 1))}
-                className="px-2 h-full hover:bg-neutral-800 text-neutral-200 font-bold text-xs cursor-pointer"
+                className="px-1.5 h-full hover:bg-neutral-800 text-neutral-200 font-bold text-xs cursor-pointer"
                 title="Increase command result text size"
               >
                 A+
@@ -2055,7 +2175,7 @@ export default function Terminal({
               title={showAccessoryBar ? 'Hide touch keys bar for more output room' : 'Show touch keys bar'}
             >
               <Keyboard size={13} />
-              <span className="hidden md:inline">{showAccessoryBar ? 'Hide Keys' : 'Keys'}</span>
+              <span className="hidden xl:inline">{showAccessoryBar ? 'Hide Keys' : 'Keys'}</span>
             </button>
           )}
 
@@ -2065,7 +2185,7 @@ export default function Terminal({
               type="button"
               id="terminal-maximize-btn"
               onClick={onToggleMaximize}
-              className={`h-7 px-2.5 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 isMaximized
                   ? 'bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-400'
                   : 'bg-indigo-950/80 hover:bg-indigo-800 text-indigo-200 border-indigo-600/80'
@@ -2073,7 +2193,7 @@ export default function Terminal({
               title={isMaximized ? 'Restore Split Screen' : 'Maximize Terminal Screen for Larger Output'}
             >
               {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              <span>{isMaximized ? 'Split' : 'Expand'}</span>
+              <span className="hidden sm:inline">{isMaximized ? 'Split' : 'Expand'}</span>
             </button>
           )}
         </div>
@@ -2722,6 +2842,18 @@ export default function Terminal({
                 value={replMode ? replInput : input}
                 onChange={(e) => replMode ? setReplInput(e.target.value) : handleShellInputChange(e.target.value)}
                 onKeyDown={handleKeyDown}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData.getData('text');
+                  if (pasted && (pasted.includes('\n') || pasted.includes('\\') || pasted.trim().startsWith('#'))) {
+                    e.preventDefault();
+                    const sanitized = preprocessCommandString(pasted);
+                    if (replMode) {
+                      setReplInput(sanitized || pasted.replace(/[\r\n]+/g, ' '));
+                    } else {
+                      handleShellInputChange(sanitized || pasted.replace(/[\r\n]+/g, ' '));
+                    }
+                  }
+                }}
                 placeholder={replMode ? "Enter Python expression or statement..." : "Type command (e.g. apk add, ls -la, help, nmap)..."}
                 className="w-full bg-transparent border-0 outline-none ring-0 p-0 font-mono text-base sm:text-base md:text-lg text-neutral-100 placeholder-neutral-500 caret-emerald-400 leading-normal"
               />

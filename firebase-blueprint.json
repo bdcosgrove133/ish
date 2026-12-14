@@ -1,0 +1,319 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Non-PII terminal workspace preferences and installed package list for a signed-in user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "themeId": {
+          "type": "string",
+          "description": "Selected terminal color theme identifier.",
+          "enum": ["classic", "retro-crt", "matrix", "dracula", "solarized-dark", "monokai"],
+          "maxLength": 32
+        },
+        "fontSize": {
+          "type": "integer",
+          "description": "Terminal font size in pixels (10 to 24)."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Active virtual filesystem working directory.",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^/.*"
+        },
+        "installedPackages": {
+          "type": "array",
+          "description": "List of installed virtual apk package identifiers (max 100)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": ["ownerId", "themeId", "fontSize", "cwd", "installedPackages", "createdAt", "updatedAt"]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Strictly owner-isolated personally identifiable user profile fields.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the profile owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email address.",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "format": "uri",
+          "description": "Optional profile avatar URL.",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "FavoriteCommandItem": {
+      "title": "FavoriteCommandItem",
+      "description": "A user-saved favorite terminal command or multi-line script.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "category": {
+          "type": "string",
+          "enum": ["custom", "hacking", "cryptography", "cryptocurrency"],
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "command", "category", "createdAt", "updatedAt"]
+    },
+    "SeedVaultRecord": {
+      "title": "SeedVaultRecord",
+      "description": "User-saved encrypted or recovery seed vault entry synced privately.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "network": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "wordCount": {
+          "type": "integer"
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "phrase": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "ciphertext": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "salt": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sourcePath": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "label", "network", "wordCount", "encrypted", "createdAt", "updatedAt"]
+    },
+    "WatchlistAddressRecord": {
+      "title": "WatchlistAddressRecord",
+      "description": "Bookmarked cryptocurrency wallet address for multi-chain research and Watch-Only inspection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "address": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 128
+        },
+        "network": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "chainId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "address", "network", "label", "createdAt", "updatedAt"]
+    },
+    "WorkspaceFileRecord": {
+      "title": "WorkspaceFileRecord",
+      "description": "Cloud-synced user file or dotfile (~/.ish_snippets, ~/.zshrc, custom scripts).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^/.*"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 32768
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "path", "name", "content", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Per-user terminal workspace preferences and installed packages."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Strictly private user PII profile document (docId = profile)."
+    },
+    "/users/{userId}/favorites/{favId}": {
+      "schema": { "$ref": "#/entities/FavoriteCommandItem" },
+      "description": "User's saved favorite terminal commands and scripts."
+    },
+    "/users/{userId}/seeds/{seedId}": {
+      "schema": { "$ref": "#/entities/SeedVaultRecord" },
+      "description": "User's privately encrypted seed vault backups."
+    },
+    "/users/{userId}/watchlist/{watchId}": {
+      "schema": { "$ref": "#/entities/WatchlistAddressRecord" },
+      "description": "User's bookmarked cryptocurrency addresses across EVM, Bitcoin, and Solana."
+    },
+    "/users/{userId}/workspace_files/{fileId}": {
+      "schema": { "$ref": "#/entities/WorkspaceFileRecord" },
+      "description": "User's cloud-synced virtual filesystem dotfiles and saved scripts."
+    }
+  }
+}

@@ -206,5 +206,9 @@ export const BUNDLE_ALIASES: Record<string, string[]> = {
   'forensics': ['strace', 'lsof', 'binutils', 'socat'],
   'devops': ['git', 'tmux', 'jq', 'tree', 'openssh'],
   'matrix': ['cmatrix', 'figlet', 'cowsay', 'fortune', 'neofetch'],
-  'toys': ['cmatrix', 'figlet', 'cowsay', 'fortune']
+  'toys': ['cmatrix', 'figlet', 'cowsay', 'fortune'],
+  'netcat-openbsd': ['netcat', 'netcat-openbsd'],
+  'netcat-traditional': ['netcat'],
+  'openssh-client': ['openssh', 'openssh-client'],
+  'openssh-server': ['openssh']
 };
