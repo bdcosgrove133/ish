@@ -20,6 +20,64 @@ export interface Workflow {
 }
 
 export const PREMADE_WORKFLOWS: Workflow[] = [
+  // 0. CRYPTOCURRENCY: Safe End-to-End Crypto Transfer Sequence (Recommended Order)
+  {
+    id: 'crypto-transfer-sequence',
+    title: 'Safe Crypto Transfer Sequence (Tokens First → Native)',
+    tagline: 'Follow the exact 7-step order to verify wallet, destination, gas, ERC-20 tokens, and native sweep',
+    category: 'cryptocurrency',
+    badge: 'Transfer Sequence',
+    difficulty: 'Beginner',
+    duration: '3 mins',
+    requiredPackages: ['curl', 'jq'],
+    description: 'Proper end-to-end checklist for moving cryptocurrency without stranding tokens or losing funds to a wrong chain or address. Always verify the network and destination, move ERC-20 tokens while you still hold native gas, and sweep native coins last.',
+    objective: 'Connect a source wallet, verify chain and balance, validate the destination address checksum, benchmark live gas, audit ERC-20 tokens before native gas, preview calldata, and open the 4-step transfer modal to confirm.',
+    steps: [
+      {
+        stepNumber: 1,
+        title: 'Connect Source Wallet & Verify Active Session',
+        command: 'wallet connect && wallet status',
+        explanation: 'Authorizes MetaMask (or opens the Wallet Hub), sets $WALLET, and confirms your active source address and signer status.'
+      },
+      {
+        stepNumber: 2,
+        title: 'Confirm Target Network, Live Balance & Shell Env',
+        command: 'wallet chain && wallet balance && wallet env',
+        explanation: 'Double-checks that you are on the exact chain where your funds live (Ethereum, Base, Arbitrum, Optimism, Polygon, BSC, or Sepolia) before sending.'
+      },
+      {
+        stepNumber: 3,
+        title: 'Validate Destination Address Checksum & Type',
+        command: 'crypto checksum 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 && wallet inspect 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045',
+        explanation: 'Verifies EIP-55 mixed-case checksum formatting and checks whether the recipient is an EOA wallet or smart contract (replace with your destination).'
+      },
+      {
+        stepNumber: 4,
+        title: 'Check Live Gas Prices & Fee Reserves',
+        command: 'crypto gas',
+        explanation: 'Reads live gas prices across all supported EVM chains and Bitcoin sat/vB fees so you reserve enough native coin for both token and final sweeps.'
+      },
+      {
+        stepNumber: 5,
+        title: 'Scan ERC-20 Token Balances Before Sweeping Gas',
+        command: 'wallet tokens $WALLET',
+        explanation: 'Lists held ERC-20 tokens on the active network. Always transfer these FIRST before sweeping 100% of your native ETH/POL/BNB gas balance.'
+      },
+      {
+        stepNumber: 6,
+        title: 'Preview ABI Transfer Calldata (Optional Safety Check)',
+        command: 'crypto encode "transfer(address,uint256)" 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 1000000',
+        explanation: 'Encodes a standard ERC-20 transfer(address,uint256) payload locally to confirm the exact 4-byte selector (0xa9059cbb) and recipient word before signing.'
+      },
+      {
+        stepNumber: 7,
+        title: 'Run Auto-Sweep All (Tokens → Native) & Confirm in Wallet',
+        command: 'wallet transfer',
+        explanation: 'Opens Transfer Funds where 1-click Auto-Sweep All moves ERC-20 tokens first, re-estimates gas, and sweeps max native coin. Or run: wallet auto-sweep <0x_dest> [--dry-run].'
+      }
+    ]
+  },
+
   // 1. CRYPTOGRAPHY: Asymmetric RSA Key Exchange & AES-256 Symmetric Encryption
   {
     id: 'crypto-rsa-aes',
@@ -869,27 +927,33 @@ export const PREMADE_WORKFLOWS: Workflow[] = [
       },
       {
         stepNumber: 2,
-        title: 'Inspect Linked Wallet Status & Exported Env Vars',
-        command: 'wallet status && wallet env',
-        explanation: 'Displays active MetaMask provider, EVM network, live balance, and shell variables usable in scripts.'
+        title: 'Verify Linked Wallet, Network & Exported Env Vars',
+        command: 'wallet status && wallet chain && wallet env',
+        explanation: 'Displays active MetaMask provider, EVM network, and shell variables usable in scripts.'
       },
       {
         stepNumber: 3,
-        title: 'Query Live Native Balance, Block Height & Gas Price',
+        title: 'Check Live Native Balance, Block Height & Gas Price',
         command: 'wallet balance && wallet rpc eth_blockNumber && wallet rpc eth_gasPrice',
         explanation: 'Executes live JSON-RPC calls through your connected MetaMask provider and active EVM network.'
       },
       {
         stepNumber: 4,
+        title: 'Scan Authorized Accounts & ERC-20 Tokens First',
+        command: 'wallet accounts && wallet tokens $WALLET',
+        explanation: 'Lists authorized MetaMask accounts and checks ERC-20 holdings before sweeping native gas.'
+      },
+      {
+        stepNumber: 5,
         title: 'Sign Cryptographic Ownership Challenge in MetaMask',
         command: 'wallet sign "Verify iSH Terminal session for $WALLET"',
         explanation: 'Prompts MetaMask personal_sign with $WALLET automatically expanded and logs the hex signature in terminal history.'
       },
       {
-        stepNumber: 5,
-        title: 'Inspect Authorized Accounts & Open Transfer Funds',
-        command: 'wallet accounts && wallet transfer',
-        explanation: 'Lists authorized MetaMask accounts and launches Transfer Funds for native max sweeps or ERC-20 transfers.'
+        stepNumber: 6,
+        title: 'Open 4-Step Transfer Funds (Tokens → Native)',
+        command: 'wallet transfer',
+        explanation: 'Launches Transfer Funds in proper sequence: Source → Destination → ERC-20 First → Native Max Sweep.'
       }
     ]
   },

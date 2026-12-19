@@ -441,18 +441,30 @@ export function saveSeedEntryToVfsFile(
     return { fs, filePath: '', error: dirRes.error };
   }
 
-  const slug =
+  const baseSlug =
     entry.label
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '') || 'wallet-seed';
   const ext = entry.encrypted ? '.seed.enc.json' : '.seed.txt';
-  const filePath = `${folderPath}/${slug}${ext}`;
+  let slug = baseSlug;
+  let filePath = `${folderPath}/${slug}${ext}`;
+  const candidateExisting = dirRes.fs[filePath];
+  if (candidateExisting && candidateExisting.type === 'file') {
+    const existingText = candidateExisting.content || '';
+    const sameEntry = existingText.includes(entry.id);
+    if (!sameEntry) {
+      const shortId = entry.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6) || 'backup';
+      slug = `${baseSlug}-${shortId}`;
+      filePath = `${folderPath}/${slug}${ext}`;
+    }
+  }
   const now = new Date().toISOString();
 
   const fileContent = entry.encrypted
     ? JSON.stringify(
         {
+          entryId: entry.id,
           label: entry.label,
           network: entry.network,
           wordCount: entry.wordCount,
@@ -467,6 +479,7 @@ export function saveSeedEntryToVfsFile(
       ) + '\n'
     : [
         `# iSH Wallet Seed Backup`,
+        `Entry ID  : ${entry.id}`,
         `Label     : ${entry.label}`,
         `Network   : ${entry.network}`,
         `Words     : ${entry.wordCount}`,

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Cloud,
@@ -76,8 +76,12 @@ export default function FirebaseAccountModal({
   const [savingWatch, setSavingWatch] = useState(false);
   const [copiedSignUrl, setCopiedSignUrl] = useState(false);
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (isOpen) {
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
+    if (justOpened) {
       setFormError(null);
       if (activeWalletAddress && !newAddress.trim()) {
         setNewAddress(activeWalletAddress);

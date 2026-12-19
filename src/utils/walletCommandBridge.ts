@@ -40,6 +40,7 @@ import {
   keccak256Hex,
   toEip55ChecksumAddress
 } from './cryptoResearch';
+import { formatCryptoHelp, runExpandedCryptoSubcommand } from './cryptoCommands';
 import { validateWalletAddress } from './walletValidator';
 import { expandShellVariables } from './zshrc';
 
@@ -66,6 +67,16 @@ export interface WalletCliBridgeContext {
     explorerTxUrl: string;
     amountFormatted: string;
     symbol: string;
+  }>;
+  onSendTokenTransfer?: (params: {
+    to: string;
+    tokenAddress: string;
+    amountRaw: bigint;
+    symbol: string;
+    amountFormatted: string;
+  }) => Promise<{
+    txHash: string;
+    explorerTxUrl: string;
   }>;
   onCallWalletRpc: (method: string, params: unknown[]) => Promise<unknown>;
   onRefreshWalletBalance: () => Promise<string | null>;
@@ -245,6 +256,8 @@ const ASYNC_WALLET_SUBCOMMANDS = new Set([
   'send',
   'transfer',
   'sweep',
+  'auto-sweep',
+  'autosweep',
   'seeds',
   'seed',
   'vault',
@@ -295,6 +308,10 @@ function isSingleAsyncWalletOrWeb3Command(
   if (head === 'wallet' || head === 'metamask') {
     const sub = (tokens[1] || (head === 'metamask' ? 'status' : 'connect')).toLowerCase();
     return ASYNC_WALLET_SUBCOMMANDS.has(sub) || looksLikeWalletAddress(tokens[1]);
+  }
+
+  if (head === 'auto-sweep' || head === 'autosweep') {
+    return true;
   }
 
   if (head === 'crypto' || head === 'cast') {
@@ -675,12 +692,15 @@ async function executeSingleAsyncWalletCommand(
     return { handled: false, output: '' };
   }
 
-  if (head !== 'wallet' && head !== 'metamask') {
+  const isBareAutoSweep = head === 'auto-sweep' || head === 'autosweep';
+  if (head !== 'wallet' && head !== 'metamask' && !isBareAutoSweep) {
     return { handled: false, output: '' };
   }
 
-  const sub = (tokens[1] || (head === 'metamask' ? 'status' : 'connect')).toLowerCase();
-  const args = tokens.slice(2);
+  const sub = isBareAutoSweep
+    ? 'auto-sweep'
+    : (tokens[1] || (head === 'metamask' ? 'status' : 'connect')).toLowerCase();
+  const args = isBareAutoSweep ? tokens.slice(1) : tokens.slice(2);
 
   if (sub === 'status') {
     if (!ctx.connectedWallet) {
@@ -798,7 +818,9 @@ async function executeSingleAsyncWalletCommand(
           newEnv: mergeWalletVarsIntoEnv(ctx.shellEnv, watched),
           envMutated: true,
           output: [
-            `[LINKED WATCH-ONLY] ${watched.providerName} -> ${watched.chainLabel}`,
+            `${
+              watched.isWatchOnly ? '[LINKED WATCH-ONLY]' : '[CONNECTED LIVE]'
+            } ${watched.providerName} -> ${watched.chainLabel}`,
             `Address  : ${watched.address}`,
             `Balance  : ${
               watched.balanceFormatted !== null
@@ -819,15 +841,38 @@ async function executeSingleAsyncWalletCommand(
   }
 
   if (sub === 'connect') {
+    const forceReconnect = args.some((a) => a === '--force' || a === '--reconnect' || a === '-f');
+    if (ctx.connectedWallet && !forceReconnect) {
+      return {
+        handled: true,
+        updatedWallet: ctx.connectedWallet,
+        walletMutated: true,
+        newEnv: mergeWalletVarsIntoEnv(ctx.shellEnv, ctx.connectedWallet),
+        envMutated: true,
+        output: [
+          `[ALREADY CONNECTED] ${ctx.connectedWallet.providerName}${
+            ctx.connectedWallet.isWatchOnly ? ' (Watch-Only)' : ''
+          } -> ${ctx.connectedWallet.chainLabel} (${ctx.connectedWallet.chainId || 'evm'})`,
+          `Address    : ${ctx.connectedWallet.address}`,
+          `Balance    : ${
+            ctx.connectedWallet.balanceFormatted !== null
+              ? `${ctx.connectedWallet.balanceFormatted} ${ctx.connectedWallet.nativeSymbol}`
+              : 'refreshing...'
+          }`,
+          `Shell Env  : $WALLET & $METAMASK_ADDRESS linked to terminal`,
+          `Tip        : Run "wallet connect --force" to pair a different wallet.`
+        ].join('\n')
+      };
+    }
     try {
       const wallet = await ctx.onConnectMetaMask();
       if (!wallet) {
         const iframeHint = isEmbeddedIframe()
-          ? 'Browser extensions cannot inject into embedded preview frames.\nTip: Click "Open in New Tab" in the modal for live MetaMask extension signing, or run:\n  wallet connect <0x_your_address>  (links Watch-Only & exports $WALLET immediately)'
-          : 'No browser wallet extension responded — opened Connect Wallet & MetaMask Hub.\nTip: You can also run: wallet connect <0x_your_address>';
+          ? 'Started MetaMask Connect (QR / Mobile) pairing in the wallet modal.\nScan the QR code with the MetaMask Mobile app, click "Open in New Tab" for the browser extension, or run:\n  wallet connect <0x_your_address>  (links Watch-Only immediately)'
+          : 'Started MetaMask Connect (QR / Mobile) pairing in the wallet modal.\nScan the QR code with MetaMask Mobile, or run: wallet connect <0x_your_address>';
         return {
           handled: true,
-          output: `No injected MetaMask provider detected in this frame — opened Connect Wallet & MetaMask Hub.\n${iframeHint}`
+          output: `Opened Connect Wallet & MetaMask Hub.\n${iframeHint}`
         };
       }
       return {
@@ -960,11 +1005,18 @@ async function executeSingleAsyncWalletCommand(
     if (action === 'switch' || action === 'select' || action === 'pick') {
       try {
         const accounts = await ctx.onRequestWalletAccounts();
-        const nextPrimary = accounts[0] || ctx.connectedWallet.address;
+        if (accounts.length === 0) {
+          return {
+            handled: true,
+            isError: true,
+            output: 'wallet accounts: no accounts were authorized in MetaMask.'
+          };
+        }
+        const nextPrimary = accounts[0];
         const updatedWallet: ConnectedWalletState = {
           ...ctx.connectedWallet,
           address: nextPrimary,
-          accounts: accounts.length > 0 ? accounts : ctx.connectedWallet.accounts
+          accounts
         };
         return {
           handled: true,
@@ -982,7 +1034,7 @@ async function executeSingleAsyncWalletCommand(
         return {
           handled: true,
           isError: true,
-          output: `wallet accounts: ${err instanceof Error ? err.message : 'Account switch canceled.'}`
+          output: `wallet accounts: ${formatWalletError(err, 'Account switch canceled.')}`
         };
       }
     }
@@ -1075,7 +1127,7 @@ async function executeSingleAsyncWalletCommand(
         handled: true,
         isError: true,
         output:
-          'wallet sign: active wallet is Watch-Only. Open the app in a standalone browser tab and connect MetaMask extension to sign messages.'
+          'wallet sign: active wallet is Watch-Only. Create/import an In-App Signer or connect MetaMask in Connect Wallet to sign messages.'
       };
     }
     const message =
@@ -1193,6 +1245,184 @@ async function executeSingleAsyncWalletCommand(
     };
   }
 
+  if (sub === 'auto-sweep' || sub === 'autosweep') {
+    const isDryRun = args.some((a) => a === '--dry-run' || a === '-n' || a === 'plan');
+    const cleanArgs = args.filter((a) => a !== '--dry-run' && a !== '-n' && a !== 'plan');
+    const dest = normalizeWalletAddressInput(cleanArgs[0] || '');
+
+    if (!dest) {
+      ctx.onOpenWalletModal('transfer');
+      return {
+        handled: true,
+        output: [
+          'Usage: wallet auto-sweep <0x_destination> [--dry-run]',
+          'Runs full sequence: scan ERC-20 tokens → transfer tokens first → re-estimate gas → send max native balance.',
+          'Opened Wallet Transfer Funds panel so you can also run 1-click Auto-Sweep All.'
+        ].join('\n')
+      };
+    }
+
+    const check = validateWalletAddress(dest);
+    if (!check.valid || check.network !== 'ethereum') {
+      return {
+        handled: true,
+        isError: true,
+        output: `wallet auto-sweep: invalid EVM destination "${dest}" (${check.valid ? `detected ${check.networkLabel}` : check.reason})`
+      };
+    }
+
+    if (!ctx.connectedWallet || ctx.connectedWallet.ecosystem !== 'evm' || ctx.connectedWallet.isWatchOnly) {
+      ctx.onOpenWalletModal('transfer', check.address);
+      return {
+        handled: true,
+        isError: true,
+        output:
+          'wallet auto-sweep: connect a live MetaMask wallet or In-App Signer first. Opened Transfer Funds panel.'
+      };
+    }
+
+    if (check.address.toLowerCase() === ctx.connectedWallet.address.toLowerCase()) {
+      return {
+        handled: true,
+        isError: true,
+        output: 'wallet auto-sweep: destination matches your active source wallet.'
+      };
+    }
+
+    const chainId = ctx.connectedWallet.chainId || '0x1';
+    let tokensResult: Awaited<ReturnType<typeof scanChainTokenBalances>> = [];
+    let estResult: Awaited<ReturnType<typeof estimateNativeEvmTransferSweep>>;
+    try {
+      [tokensResult, estResult] = await Promise.all([
+        scanChainTokenBalances(chainId, ctx.connectedWallet.address).catch(() => []),
+        estimateNativeEvmTransferSweep(ctx.connectedWallet.address, check.address, chainId)
+      ]);
+    } catch (err) {
+      return {
+        handled: true,
+        isError: true,
+        output: `wallet auto-sweep: ${formatWalletError(err, 'Unable to inspect balances and estimate gas.')}`
+      };
+    }
+
+    const heldTokens = tokensResult.filter((t) => t.balanceRaw > 0n);
+
+    if (isDryRun) {
+      const planLines = [
+        `Auto-Sweep Plan (${ctx.connectedWallet.chainLabel}) [DRY RUN]`,
+        `  From    : ${ctx.connectedWallet.address}`,
+        `  To      : ${check.address}`,
+        `  Tokens  : ${heldTokens.length > 0 ? heldTokens.map((t) => `${t.balanceFormatted} ${t.symbol}`).join(', ') : '(none detected)'}`,
+        `  Native  : ${estResult.balanceFormatted} ${estResult.symbol} (est. max sweep: ${estResult.maxSendableFormatted} ${estResult.symbol}, gas ~${estResult.estimatedFeeFormatted} ${estResult.symbol})`,
+        '',
+        'Execution Order:'
+      ];
+      heldTokens.forEach((t, i) => {
+        planLines.push(`  ${i + 1}. Sweep ${t.balanceFormatted} ${t.symbol} (ERC-20)`);
+      });
+      planLines.push(
+        `  ${heldTokens.length + 1}. Re-estimate gas & sweep remaining ${estResult.symbol}`,
+        '',
+        `Run "wallet auto-sweep ${check.address}" to execute.`
+      );
+      return { handled: true, output: planLines.join('\n') };
+    }
+
+    const receiptLines: string[] = [
+      `Auto-Sweep Execution (${ctx.connectedWallet.providerName} · ${ctx.connectedWallet.chainLabel})`,
+      `  From: ${ctx.connectedWallet.address}`,
+      `  To  : ${check.address}`,
+      ''
+    ];
+    let sentCount = 0;
+
+    // 1. Transfer ERC-20 tokens first while native gas is still held
+    if (heldTokens.length > 0) {
+      if (!ctx.onSendTokenTransfer) {
+        ctx.onOpenWalletModal('transfer', check.address);
+        return {
+          handled: true,
+          isError: true,
+          output: `Found ${heldTokens.length} ERC-20 token(s) to sweep first. Opened Transfer Funds panel for Auto-Sweep All.`
+        };
+      }
+      for (const tok of heldTokens) {
+        try {
+          const res = await ctx.onSendTokenTransfer({
+            to: check.address,
+            tokenAddress: tok.address,
+            amountRaw: tok.balanceRaw,
+            symbol: tok.symbol,
+            amountFormatted: tok.balanceFormatted
+          });
+          sentCount += 1;
+          receiptLines.push(
+            `  [OK] ${tok.balanceFormatted} ${tok.symbol} -> ${res.txHash}`,
+            `       ${res.explorerTxUrl}`
+          );
+        } catch (err) {
+          receiptLines.push(
+            `  [STOPPED] ${tok.symbol}: ${formatWalletError(err, 'Rejected or failed.')}`
+          );
+          return {
+            handled: true,
+            isError: true,
+            output: receiptLines.join('\n')
+          };
+        }
+      }
+    } else {
+      receiptLines.push('  [SKIP] No preset ERC-20 token balances detected.');
+    }
+
+    // 2. Re-estimate gas fresh after token sweeps
+    const freshEst = await estimateNativeEvmTransferSweep(
+      ctx.connectedWallet.address,
+      check.address,
+      chainId
+    ).catch(() => estResult);
+
+    if (freshEst.maxSendableWei <= 0n) {
+      receiptLines.push(
+        `  [SKIP] Native ${freshEst.symbol}: balance (${freshEst.balanceFormatted}) does not exceed gas buffer (${freshEst.estimatedFeeFormatted}).`
+      );
+      return {
+        handled: true,
+        isError: sentCount === 0,
+        output: receiptLines.join('\n')
+      };
+    }
+
+    // 3. Execute final native max sweep
+    try {
+      const nativeRes = await ctx.onSendWalletTransfer({
+        to: check.address,
+        amountStr: freshEst.maxSendableFormatted,
+        useMaxSweep: true
+      });
+      sentCount += 1;
+      receiptLines.push(
+        `  [OK] ${nativeRes.amountFormatted} ${nativeRes.symbol} (Max Sweep) -> ${nativeRes.txHash}`,
+        `       ${nativeRes.explorerTxUrl}`,
+        '',
+        `Completed ${sentCount} transaction(s) in sequence (ERC-20 → Native).`
+      );
+      return {
+        handled: true,
+        output: receiptLines.join('\n')
+      };
+    } catch (err) {
+      receiptLines.push(
+        `  [STOPPED] Native ${freshEst.symbol}: ${formatWalletError(err, 'Rejected or failed.')}`
+      );
+      return {
+        handled: true,
+        isError: true,
+        output: receiptLines.join('\n')
+      };
+    }
+  }
+
   if (sub === 'send' || sub === 'transfer' || sub === 'sweep') {
     const dest = normalizeWalletAddressInput(args[0] || '');
     const amountArg = (args[1] || '').trim();
@@ -1236,7 +1466,7 @@ async function executeSingleAsyncWalletCommand(
         handled: true,
         isError: true,
         output:
-          'wallet send: live MetaMask extension required to sign & send. Opened Transfer Funds panel.'
+          'wallet send: live In-App Signer or MetaMask extension required to sign & send. Opened Transfer Funds panel.'
       };
     }
 
@@ -1632,20 +1862,7 @@ async function executeCryptoResearchCommand(
   if (sub === 'help' || sub === '--help' || sub === '-h') {
     return {
       handled: true,
-      output: `Crypto Research Workbench CLI:
-  crypto market [BTC ETH SOL ...] Live spot USD prices, 24h change & market cap
-  crypto gas                      Live gas Gwei & transfer cost across 7 EVM chains + BTC sat/vB
-  crypto address <addr> [chain]   Deep BTC / EVM / SOL address, UTXO, nonce & contract profiler
-  crypto tx <hash> [chain]        Inspect live Bitcoin TXID or EVM transaction receipt
-  crypto block <ref> [chain]      Inspect live EVM or Bitcoin ('btc') block header & utilization
-  crypto portfolio [0x_addr]      Multi-chain EVM balance + ERC-20 token holdings matrix
-  crypto tokens [0x_addr] [erc20] Scan preset or custom ERC-20 contract balances
-  crypto decode <0x_calldata>     Decode EVM 4-byte function selector & 32-byte ABI arguments
-  crypto sig "<fn(types)>"        Compute Keccak-256 4-byte Solidity selector & full event topic0
-  crypto keccak <text_or_0xhex>   Compute Ethereum Keccak-256 cryptographic digest
-  crypto checksum <0x_address>    Validate or convert address to EIP-55 mixed-case checksum
-  crypto units <val> <unit>       Convert wei/gwei/eth, sat/mbtc/btc, or lamports/sol
-  crypto bip39 "<seed words>"     Analyze mnemonic entropy bits, SHA-256 fingerprint & HD paths`
+      output: formatCryptoHelp()
     };
   }
 
@@ -1953,10 +2170,23 @@ async function executeCryptoResearchCommand(
     };
   }
 
+  const defaultChainId =
+    ctx.connectedWallet?.ecosystem === 'evm'
+      ? ctx.connectedWallet.chainId || '0x1'
+      : ctx.shellEnv.WALLET_CHAIN_ID || '0x1';
+  const connectedAddress =
+    ctx.connectedWallet?.ecosystem === 'evm'
+      ? ctx.connectedWallet.address
+      : ctx.shellEnv.METAMASK_ADDRESS || ctx.shellEnv.ETH_ADDRESS;
+  const expanded = await runExpandedCryptoSubcommand(sub, rest, defaultChainId, connectedAddress);
+  if (expanded.handled) {
+    return expanded;
+  }
+
   return {
     handled: true,
     isError: true,
-    output: `crypto: unknown subcommand "${sub}". Run "crypto --help" for research commands.`
+    output: `crypto: unknown subcommand "${sub}". Run "crypto --help" for all crypto commands.`
   };
 }
 

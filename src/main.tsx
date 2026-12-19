@@ -9,6 +9,14 @@ if (typeof window !== 'undefined') {
     if (typeof filename === 'string' && filename.includes('webkit-masked-url://')) {
       return true;
     }
+    const origin = window.location?.origin || '';
+    const sourceUrl =
+      err && typeof err === 'object' && typeof (err as { sourceURL?: unknown }).sourceURL === 'string'
+        ? (err as { sourceURL: string }).sourceURL
+        : '';
+    if (sourceUrl.includes('webkit-masked-url://')) {
+      return !origin || !sourceUrl.includes(origin);
+    }
     const stack =
       err && typeof err === 'object' && typeof (err as { stack?: unknown }).stack === 'string'
         ? (err as { stack: string }).stack
@@ -16,7 +24,6 @@ if (typeof window !== 'undefined') {
     if (!stack.includes('webkit-masked-url://')) {
       return false;
     }
-    const origin = window.location?.origin || '';
     if (origin && stack.includes(origin)) {
       return false;
     }

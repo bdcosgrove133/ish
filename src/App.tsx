@@ -62,11 +62,14 @@ import {
   fetchErc20TokenInfo,
   fetchLiveNativeBalance,
   findAuthorizedEvmProviderQuietly,
+  findAuthorizedInAppSignerQuietly,
+  findAuthorizedWindowEthereumQuietly,
   formatWalletError,
   getEvmChainMeta,
   isEmbeddedIframe,
   isMetaMaskProvider,
   loadPersistedWalletConnection,
+  normalizeChainIdHex,
   pickFundedEvmChain,
   requestEvmAccountsSelection,
   savePersistedWalletConnection,
@@ -79,6 +82,19 @@ import {
   signMessageWithConnectedWallet,
   switchEvmWalletChain
 } from './utils/walletConnector';
+import {
+  createRandomLocalSigner,
+  importLocalSigner,
+  clearSavedLocalSigner,
+  sendNativeTransferWithPrivateKey,
+  sendTokenTransferWithPrivateKey
+} from './utils/localWalletProvider';
+import {
+  clearMetaMaskSdkDisplayUriCallback,
+  connectMetaMaskWithSdk,
+  disconnectMetaMaskSdkSession,
+  restoreMetaMaskSdkSessionQuietly
+} from './utils/metamaskSdkProvider';
 import { emitTerminalValidationFeedback } from './utils/walletValidator';
 import { 
   Terminal as TermIcon, 
@@ -134,7 +150,7 @@ export default function App() {
     return ['curl'];
   });
   const [theme, setTheme] = useState<TerminalTheme>(TERMINAL_THEMES[0]);
-  const [fontSize, setFontSize] = useState(15);
+  const [fontSize, setFontSize] = useState(17);
   const systemMetrics = useLiveSystemMetrics(installedPackages.length, Object.keys(fs).length);
 
   useEffect(() => {
@@ -154,7 +170,7 @@ export default function App() {
 
   // Responsive Screen Layout Mode & Desktop Resizable Split Width
   const [layoutMode, setLayoutMode] = useState<'split' | 'terminal' | 'tools'>('split');
-  const [rightPaneWidth, setRightPaneWidth] = useState<number>(380);
+  const [rightPaneWidth, setRightPaneWidth] = useState<number>(340);
   const [isResizing, setIsResizing] = useState(false);
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
@@ -215,10 +231,22 @@ export default function App() {
   const connectedWalletRef = useRef<ConnectedWalletState | null>(null);
   connectedWalletRef.current = connectedWallet;
   const [connectingProviderId, setConnectingProviderId] = useState<string | null>(null);
+  const [mmSdkQrUri, setMmSdkQrUri] = useState<string | null>(null);
+  const mmSdkAttemptIdRef = useRef(0);
   const [walletError, setWalletError] = useState<string | null>(null);
   const [signingWallet, setSigningWallet] = useState(false);
+  const [headerWalletCopied, setHeaderWalletCopied] = useState(false);
+  const headerWalletCopyTimerRef = useRef<number | null>(null);
   const activeRawProviderRef = useRef<unknown>(null);
   const [providerBindNonce, setProviderBindNonce] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      if (headerWalletCopyTimerRef.current !== null) {
+        window.clearTimeout(headerWalletCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   const setActiveRawProvider = React.useCallback((raw: unknown) => {
     activeRawProviderRef.current = raw;
@@ -366,7 +394,7 @@ export default function App() {
       if (snap.preferences) {
         const matchedTheme = TERMINAL_THEMES.find((t) => t.id === snap.preferences?.themeId);
         if (matchedTheme) setTheme(matchedTheme);
-        if (snap.preferences.fontSize >= 10 && snap.preferences.fontSize <= 24) {
+        if (snap.preferences.fontSize >= 10 && snap.preferences.fontSize <= 28) {
           setFontSize(snap.preferences.fontSize);
         }
         if (snap.preferences.installedPackages.length > 0) {
@@ -736,6 +764,15 @@ export default function App() {
           ? (rawProv as Eip1193Provider | undefined)
           : undefined;
 
+      const isSameHydrationTarget = (prev: ConnectedWalletState | null): prev is ConnectedWalletState =>
+        Boolean(
+          prev &&
+            prev.address.toLowerCase() === target.address.toLowerCase() &&
+            prev.isWatchOnly === target.isWatchOnly &&
+            (target.ecosystem !== 'evm' ||
+              normalizeChainIdHex(prev.chainId) === normalizeChainIdHex(target.chainId))
+        );
+
       if (target.ecosystem !== 'evm') {
         try {
           const res = await fetchLiveNativeBalance(
@@ -745,7 +782,7 @@ export default function App() {
             target.chainId
           );
           return updateConnectedWalletState((prev) => {
-            if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
+            if (!isSameHydrationTarget(prev)) return prev;
             return {
               ...prev,
               balanceFormatted: res.formatted ?? prev.balanceFormatted,
@@ -755,7 +792,7 @@ export default function App() {
           });
         } catch (err) {
           return updateConnectedWalletState((prev) => {
-            if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
+            if (!isSameHydrationTarget(prev)) return prev;
             return {
               ...prev,
               balanceLoading: false,
@@ -776,7 +813,7 @@ export default function App() {
       }
 
       const immediateState = updateConnectedWalletState((prev) => {
-        if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
+        if (!isSameHydrationTarget(prev)) return prev;
         return {
           ...prev,
           balanceFormatted: res.formatted ?? prev.balanceFormatted,
@@ -785,7 +822,7 @@ export default function App() {
         };
       });
 
-      const targetChainLower = (target.chainId || '0x1').toLowerCase();
+      const targetChainCanonical = normalizeChainIdHex(target.chainId);
       void Promise.all([
         scanEvmChainBalances(target.address, evmProv, target.chainId),
         target.accounts && target.accounts.length > 1
@@ -794,8 +831,8 @@ export default function App() {
       ])
         .then(([chainBalances, accountBalances]) => {
           updateConnectedWalletState((prev) => {
-            if (!prev || prev.address.toLowerCase() !== target.address.toLowerCase()) return prev;
-            let chosenChainId = prev.chainId || '0x1';
+            if (!isSameHydrationTarget(prev)) return prev;
+            let chosenChainId = normalizeChainIdHex(prev.chainId);
             let chosenChainLabel = prev.chainLabel;
             let chosenSymbol = prev.nativeSymbol;
             let chosenFormatted = prev.balanceFormatted;
@@ -805,7 +842,7 @@ export default function App() {
             if (
               autoSwitchFundedWatchChain &&
               prev.isWatchOnly &&
-              chosenChainId.toLowerCase() === targetChainLower &&
+              chosenChainId === targetChainCanonical &&
               (!res.wei || res.wei === 0n)
             ) {
               const funded = pickFundedEvmChain(chainBalances);
@@ -873,20 +910,45 @@ export default function App() {
     };
 
     void (async () => {
-      if (!inIframe) {
-        const wantLive = !saved || (saved.ecosystem === 'evm' && (!saved.isWatchOnly || saved.preferredLive));
-        if (wantLive || (saved && saved.ecosystem === 'evm')) {
-          const silentMatch = await findAuthorizedEvmProviderQuietly(
-            saved?.address,
-            Boolean(saved && saved.isWatchOnly && !saved.preferredLive)
-          );
-          if (cancelled) return;
-          if (silentMatch) {
-            setActiveRawProvider(silentMatch.rawProvider);
-            updateConnectedWalletState(silentMatch.wallet);
-            void hydrateWalletBalance(silentMatch.wallet, silentMatch.rawProvider);
-            return;
-          }
+      // Restore saved MetaMask Connect SDK session quietly if active
+      if (saved?.providerId === 'metamask:connect-sdk') {
+        const sdkMatch = await restoreMetaMaskSdkSessionQuietly(saved.chainId || '0x1');
+        if (sdkMatch && !cancelled) {
+          setActiveRawProvider(sdkMatch.rawProvider);
+          updateConnectedWalletState(sdkMatch.wallet);
+          void hydrateWalletBalance(sdkMatch.wallet, sdkMatch.rawProvider);
+          return;
+        }
+      }
+
+      // Restore saved In-App Web3 Signer immediately (works identically in iframes & standalone tabs)
+      if (saved?.providerId === 'local:in-app-signer') {
+        const localMatch = findAuthorizedInAppSignerQuietly(
+          saved.address,
+          false,
+          saved.chainId || '0x1'
+        );
+        if (localMatch && !cancelled) {
+          setActiveRawProvider(localMatch.rawProvider);
+          updateConnectedWalletState(localMatch.wallet);
+          void hydrateWalletBalance(localMatch.wallet, localMatch.rawProvider);
+          return;
+        }
+      }
+
+      const wantLive = !saved || (saved.ecosystem === 'evm' && (!saved.isWatchOnly || saved.preferredLive));
+      if (wantLive || (saved && saved.ecosystem === 'evm')) {
+        const exactMatchOnly = Boolean(saved && saved.isWatchOnly && !saved.preferredLive);
+        // Inside iframes, check window.ethereum directly without dispatching eip6963:requestProvider
+        const silentMatch = inIframe
+          ? await findAuthorizedWindowEthereumQuietly(saved?.address, exactMatchOnly, saved?.chainId || '0x1')
+          : await findAuthorizedEvmProviderQuietly(saved?.address, exactMatchOnly, saved?.chainId || '0x1');
+        if (cancelled) return;
+        if (silentMatch) {
+          setActiveRawProvider(silentMatch.rawProvider);
+          updateConnectedWalletState(silentMatch.wallet);
+          void hydrateWalletBalance(silentMatch.wallet, silentMatch.rawProvider);
+          return;
         }
       }
 
@@ -914,7 +976,7 @@ export default function App() {
         void hydrateWalletBalance(
           restored,
           undefined,
-          Boolean(saved.isWatchOnly && (!saved.chainId || saved.chainId === '0x1'))
+          Boolean(saved.isWatchOnly && (!saved.chainId || normalizeChainIdHex(saved.chainId) === '0x1'))
         );
       }
     })().catch(() => {});
@@ -973,6 +1035,7 @@ export default function App() {
             address: nextAddr,
             accounts,
             balanceLoading: true,
+            balanceError: undefined,
             lastSignature: undefined
           };
         });
@@ -982,8 +1045,13 @@ export default function App() {
       };
 
       const onChainChanged = (chainArg: unknown) => {
-        const chainHex = typeof chainArg === 'string' ? chainArg : '0x1';
-        const meta = getEvmChainMeta(chainHex);
+        const rawChain =
+          typeof chainArg === 'string'
+            ? chainArg
+            : typeof chainArg === 'number'
+            ? String(chainArg)
+            : '0x1';
+        const meta = getEvmChainMeta(rawChain);
         const next = updateConnectedWalletState((prev) => {
           if (!prev) return null;
           return {
@@ -991,7 +1059,8 @@ export default function App() {
             chainId: meta.chainId,
             chainLabel: meta.name,
             nativeSymbol: meta.symbol,
-            balanceLoading: true
+            balanceLoading: true,
+            balanceError: undefined
           };
         });
         if (next) {
@@ -1012,9 +1081,10 @@ export default function App() {
 
       return () => {
         try {
-          rawProv.removeListener?.('accountsChanged', onAccountsChanged);
-          rawProv.removeListener?.('chainChanged', onChainChanged);
-          rawProv.removeListener?.('disconnect', onDisconnect);
+          const detach = rawProv.removeListener || rawProv.off;
+          detach?.call(rawProv, 'accountsChanged', onAccountsChanged);
+          detach?.call(rawProv, 'chainChanged', onChainChanged);
+          detach?.call(rawProv, 'disconnect', onDisconnect);
         } catch {}
       };
     }
@@ -1067,6 +1137,59 @@ export default function App() {
     updateConnectedWalletState
   ]);
 
+  const handleCancelMetaMaskSdk = React.useCallback(() => {
+    mmSdkAttemptIdRef.current += 1;
+    clearMetaMaskSdkDisplayUriCallback();
+    setMmSdkQrUri(null);
+    setConnectingProviderId((prev) => (prev === 'metamask:connect-sdk' ? null : prev));
+    void disconnectMetaMaskSdkSession();
+  }, []);
+
+  const handleConnectMetaMaskSdk = React.useCallback(
+    async (forceRequest = false) => {
+      const attemptId = ++mmSdkAttemptIdRef.current;
+      setWalletError(null);
+      setMmSdkQrUri(null);
+      setConnectingProviderId('metamask:connect-sdk');
+      try {
+        const preferredChainId = connectedWalletRef.current?.chainId || '0x1';
+        const { wallet, rawProvider } = await connectMetaMaskWithSdk({
+          chainId: preferredChainId,
+          forceRequest,
+          onDisplayUri: (uri) => {
+            if (mmSdkAttemptIdRef.current === attemptId) {
+              setMmSdkQrUri(uri);
+            }
+          }
+        });
+        if (mmSdkAttemptIdRef.current !== attemptId) {
+          return;
+        }
+        setMmSdkQrUri(null);
+        setActiveRawProvider(rawProvider);
+        updateConnectedWalletState(wallet);
+        emitTerminalValidationFeedback(
+          `wallet connect --provider "${wallet.providerName}"`,
+          `[CONNECTED] ${wallet.providerName} (${wallet.chainLabel})\n            Address: ${wallet.address}`,
+          false
+        );
+        if (wallet.balanceLoading) {
+          await hydrateWalletBalance(wallet, rawProvider);
+        }
+      } catch (err) {
+        if (mmSdkAttemptIdRef.current === attemptId) {
+          setMmSdkQrUri(null);
+          setWalletError(formatWalletError(err, 'MetaMask pairing canceled or rejected.'));
+        }
+      } finally {
+        if (mmSdkAttemptIdRef.current === attemptId) {
+          setConnectingProviderId((prev) => (prev === 'metamask:connect-sdk' ? null : prev));
+        }
+      }
+    },
+    [hydrateWalletBalance, setActiveRawProvider, updateConnectedWalletState]
+  );
+
   const handleConnectWalletProvider = async (provider: DiscoveredWalletProvider) => {
     setWalletError(null);
     setConnectingProviderId(provider.id);
@@ -1096,6 +1219,29 @@ export default function App() {
       setWalletError(created.error || 'Invalid wallet address.');
       return;
     }
+
+    if (created.wallet.ecosystem === 'evm') {
+      try {
+        const liveMatch = isEmbeddedIframe()
+          ? await findAuthorizedWindowEthereumQuietly(created.wallet.address, true)
+          : await findAuthorizedEvmProviderQuietly(created.wallet.address, true);
+        if (liveMatch) {
+          setActiveRawProvider(liveMatch.rawProvider);
+          updateConnectedWalletState(liveMatch.wallet);
+          const hydratedLive = await hydrateWalletBalance(liveMatch.wallet, liveMatch.rawProvider);
+          const finalLive = hydratedLive || liveMatch.wallet;
+          emitTerminalValidationFeedback(
+            `wallet connect --provider "${finalLive.providerName}"`,
+            `[CONNECTED] ${finalLive.providerName} (${finalLive.chainLabel})\n            Address: ${finalLive.address}`,
+            false
+          );
+          return;
+        }
+      } catch {
+        // Fall back to watch-only if silent check throws
+      }
+    }
+
     setActiveRawProvider(null);
     updateConnectedWalletState(created.wallet);
     try {
@@ -1147,12 +1293,14 @@ export default function App() {
     try {
       const accounts = await requestEvmAccountsSelection(activeRawProviderRef.current);
       if (accounts.length === 0) return;
+      const latest = connectedWalletRef.current || active;
       const nextPrimary = accounts[0];
       const updated: ConnectedWalletState = {
-        ...active,
+        ...latest,
         address: nextPrimary,
         accounts,
         balanceLoading: true,
+        balanceError: undefined,
         lastSignature: undefined
       };
       updateConnectedWalletState(updated);
@@ -1291,7 +1439,157 @@ export default function App() {
     return res;
   };
 
+  const handleCreateInAppSigner = async (label = 'In-App Web3 Signer') => {
+    setWalletError(null);
+    try {
+      const { data, provider } = await createRandomLocalSigner(label);
+      setActiveRawProvider(provider);
+      const meta = getEvmChainMeta(provider.chainId);
+      const newWallet: ConnectedWalletState = {
+        ecosystem: 'evm',
+        providerId: 'local:in-app-signer',
+        providerName: `${data.label} (In-App Live Signer)`,
+        address: data.address,
+        accounts: [data.address],
+        chainId: meta.chainId,
+        chainLabel: meta.name,
+        nativeSymbol: meta.symbol,
+        balanceFormatted: null,
+        balanceLoading: true,
+        connectedAt: new Date().toISOString(),
+        isWatchOnly: false
+      };
+      updateConnectedWalletState(newWallet);
+      emitTerminalValidationFeedback(
+        `wallet create --in-app --address "${data.address}"`,
+        `[IN-APP LIVE SIGNER READY] Address: ${data.address}\nChain: ${meta.name}\nStatus: Live EIP-1193 signer active! Transfer & signing unlocked.`,
+        false
+      );
+      void refreshWalletDiscovery();
+      await hydrateWalletBalance(newWallet, provider);
+    } catch (err) {
+      setWalletError(formatWalletError(err, 'Failed to create in-app live wallet.'));
+    }
+  };
+
+  const handleImportInAppSigner = async (input: string, label = 'Imported Signer') => {
+    setWalletError(null);
+    try {
+      const { data, provider } = importLocalSigner(input, label);
+      setActiveRawProvider(provider);
+      const meta = getEvmChainMeta(provider.chainId);
+      const newWallet: ConnectedWalletState = {
+        ecosystem: 'evm',
+        providerId: 'local:in-app-signer',
+        providerName: `${data.label} (In-App Live Signer)`,
+        address: data.address,
+        accounts: [data.address],
+        chainId: meta.chainId,
+        chainLabel: meta.name,
+        nativeSymbol: meta.symbol,
+        balanceFormatted: null,
+        balanceLoading: true,
+        connectedAt: new Date().toISOString(),
+        isWatchOnly: false
+      };
+      updateConnectedWalletState(newWallet);
+      emitTerminalValidationFeedback(
+        `wallet import --in-app --address "${data.address}"`,
+        `[IN-APP LIVE SIGNER IMPORTED] Address: ${data.address}\nChain: ${meta.name}\nStatus: Live signing & transfers unlocked!`,
+        false
+      );
+      void refreshWalletDiscovery();
+      await hydrateWalletBalance(newWallet, provider);
+    } catch (err) {
+      setWalletError(formatWalletError(err, 'Failed to import wallet signer.'));
+      throw err;
+    }
+  };
+
+  const handleBroadcastNativeWithKey = async (params: {
+    privateKey: string;
+    to: string;
+    amountStr?: string;
+    useMaxSweep?: boolean;
+  }) => {
+    const active = connectedWalletRef.current;
+    const chainId = active?.chainId || '0x1';
+    const res = await sendNativeTransferWithPrivateKey({
+      privateKeyOrMnemonic: params.privateKey,
+      to: params.to,
+      chainId,
+      amountStr: params.amountStr,
+      useMaxSweep: params.useMaxSweep
+    });
+    emitTerminalValidationFeedback(
+      `wallet transfer --to "${params.to.trim()}" --amount "${res.amountFormatted} ${res.symbol}"`,
+      [
+        `[TX BROADCAST WITH SIGNER KEY]`,
+        `          From   : ${res.from}`,
+        `          To     : ${params.to.trim()}`,
+        `          Amount : ${res.amountFormatted} ${res.symbol}`,
+        `          TxHash : ${res.txHash}`,
+        `          Explorer: ${res.explorerTxUrl}`
+      ].join('\n'),
+      false
+    );
+    void handleRefreshConnectedBalance();
+    return res;
+  };
+
+  const handleBroadcastTokenWithKey = async (params: {
+    privateKey: string;
+    to: string;
+    tokenAddress: string;
+    amountRaw: bigint;
+    symbol: string;
+    amountFormatted: string;
+  }) => {
+    const active = connectedWalletRef.current;
+    const chainId = active?.chainId || '0x1';
+    const res = await sendTokenTransferWithPrivateKey({
+      privateKeyOrMnemonic: params.privateKey,
+      to: params.to,
+      tokenAddress: params.tokenAddress,
+      amountRaw: params.amountRaw,
+      chainId
+    });
+    emitTerminalValidationFeedback(
+      `wallet sweep-token --token "${params.symbol}" --to "${params.to.trim()}"`,
+      [
+        `[TOKEN TX BROADCAST WITH KEY]`,
+        `                Token  : ${params.amountFormatted} ${params.symbol} (${params.tokenAddress})`,
+        `                From   : ${res.from}`,
+        `                To     : ${params.to.trim()}`,
+        `                TxHash : ${res.txHash}`,
+        `                Explorer: ${res.explorerTxUrl}`
+      ].join('\n'),
+      false
+    );
+    void handleRefreshConnectedBalance();
+    return res;
+  };
+
+  const handleClearSavedLocalSigner = () => {
+    clearSavedLocalSigner();
+    void refreshWalletDiscovery();
+    const active = connectedWalletRef.current;
+    if (active?.providerId === 'local:in-app-signer') {
+      handleDisconnectWallet();
+    }
+  };
+
   const handleDisconnectWallet = React.useCallback(() => {
+    const active = connectedWalletRef.current;
+    const rawProv = activeRawProviderRef.current as { disconnect?: () => Promise<void> } | null;
+    if (active?.providerId === 'metamask:connect-sdk') {
+      void disconnectMetaMaskSdkSession();
+    } else if (active?.ecosystem === 'solana' && !active.isWatchOnly && typeof rawProv?.disconnect === 'function') {
+      void Promise.resolve().then(() => rawProv.disconnect?.()).catch(() => {});
+    }
+    mmSdkAttemptIdRef.current += 1;
+    clearMetaMaskSdkDisplayUriCallback();
+    setMmSdkQrUri(null);
     setActiveRawProvider(null);
     setWalletError(null);
     updateConnectedWalletState(null);
@@ -1305,9 +1603,10 @@ export default function App() {
       if (!active.isWatchOnly && activeRawProviderRef.current) {
         await switchEvmWalletChain(activeRawProviderRef.current, chainId);
       }
+      const latest = connectedWalletRef.current || active;
       const meta = getEvmChainMeta(chainId);
       const nextWallet: ConnectedWalletState = {
-        ...active,
+        ...latest,
         chainId: meta.chainId,
         chainLabel: meta.name,
         nativeSymbol: meta.symbol,
@@ -1372,6 +1671,20 @@ export default function App() {
     window.dispatchEvent(new CustomEvent('ish:use-wallet-in-workflows', { detail: address }));
   };
 
+  const handleCopyHeaderWalletAddress = async () => {
+    const active = connectedWalletRef.current;
+    if (!active?.address) return;
+    await copyDataToClipboard(active.address, 'Wallet address');
+    setHeaderWalletCopied(true);
+    if (headerWalletCopyTimerRef.current !== null) {
+      window.clearTimeout(headerWalletCopyTimerRef.current);
+    }
+    headerWalletCopyTimerRef.current = window.setTimeout(() => {
+      setHeaderWalletCopied(false);
+      headerWalletCopyTimerRef.current = null;
+    }, 1800);
+  };
+
   // Async Terminal CLI bridge handlers (always read live connectedWalletRef.current)
   const handleConnectMetaMaskFromCli = async (): Promise<ConnectedWalletState | null> => {
     setWalletError(null);
@@ -1382,6 +1695,7 @@ export default function App() {
       providers.find((p) => p.ecosystem === 'evm');
     if (!preferred) {
       openWalletModal('connect');
+      void handleConnectMetaMaskSdk(false);
       return null;
     }
     setConnectingProviderId(preferred.id);
@@ -1405,6 +1719,23 @@ export default function App() {
     if (created.error || !created.wallet) {
       throw new Error(created.error || 'Invalid wallet address.');
     }
+
+    if (created.wallet.ecosystem === 'evm') {
+      try {
+        const liveMatch = isEmbeddedIframe()
+          ? await findAuthorizedWindowEthereumQuietly(created.wallet.address, true)
+          : await findAuthorizedEvmProviderQuietly(created.wallet.address, true);
+        if (liveMatch) {
+          setActiveRawProvider(liveMatch.rawProvider);
+          updateConnectedWalletState(liveMatch.wallet);
+          const hydratedLive = await hydrateWalletBalance(liveMatch.wallet, liveMatch.rawProvider);
+          return hydratedLive || liveMatch.wallet;
+        }
+      } catch {
+        // Fall back to watch-only
+      }
+    }
+
     setActiveRawProvider(null);
     updateConnectedWalletState(created.wallet);
     const hydrated = await hydrateWalletBalance(created.wallet, undefined, true);
@@ -1420,14 +1751,15 @@ export default function App() {
     if (!active.isWatchOnly && activeRawProviderRef.current) {
       await switchEvmWalletChain(activeRawProviderRef.current, chainId);
     }
+    const latest = connectedWalletRef.current || active;
     const meta = getEvmChainMeta(chainId);
     const evmProv =
-      !active.isWatchOnly && activeRawProviderRef.current
+      !latest.isWatchOnly && activeRawProviderRef.current
         ? (activeRawProviderRef.current as Eip1193Provider | undefined)
         : undefined;
-    const balRes = await fetchLiveNativeBalance('evm', active.address, evmProv, meta.chainId);
+    const balRes = await fetchLiveNativeBalance('evm', latest.address, evmProv, meta.chainId);
     const nextWallet: ConnectedWalletState = {
-      ...active,
+      ...latest,
       chainId: meta.chainId,
       chainLabel: meta.name,
       nativeSymbol: meta.symbol,
@@ -1446,11 +1778,13 @@ export default function App() {
     }
     const accounts = await requestEvmAccountsSelection(activeRawProviderRef.current);
     if (accounts.length === 0) return [];
+    const latest = connectedWalletRef.current || active;
     const updated: ConnectedWalletState = {
-      ...active,
+      ...latest,
       address: accounts[0],
       accounts,
       balanceLoading: true,
+      balanceError: undefined,
       lastSignature: undefined
     };
     updateConnectedWalletState(updated);
@@ -1793,33 +2127,80 @@ export default function App() {
             </span>
           </button>
 
-          {/* Connect Wallet Button */}
+          {/* Security & Crypto Workflows Shortcut */}
           <button
-            id="header-connect-wallet-btn"
+            id="header-workflows-btn"
             type="button"
-            onClick={() => openWalletModal('connect')}
+            onClick={() => openToolsTab('workflows')}
             className={`h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-semibold text-xs flex items-center space-x-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              connectedWallet
-                ? 'bg-emerald-950/80 hover:bg-emerald-900 text-emerald-200 border border-emerald-500/70'
-                : 'bg-neutral-900 hover:bg-neutral-800 text-emerald-300 border border-emerald-700/60 hover:border-emerald-500'
+              activeTab === 'workflows' && layoutMode !== 'terminal'
+                ? 'bg-amber-600 text-white border border-amber-400'
+                : 'bg-neutral-900 hover:bg-neutral-800 text-amber-300 hover:text-white border border-amber-600/60 hover:border-amber-400'
             }`}
-            title={
-              connectedWallet
-                ? `Connected: ${connectedWallet.address} (${connectedWallet.chainLabel})`
-                : 'Connect EVM, Solana, or Bitcoin wallet'
-            }
+            title="Open Security, Cryptography & Blockchain Workflows"
           >
-            <Wallet size={14} className="text-emerald-400 shrink-0" />
-            <span className="font-mono tabular-nums">
-              {connectedWallet
-                ? `${shortenWalletAddress(connectedWallet.address, 4, 4)}${
-                    connectedWallet.balanceFormatted !== null
-                      ? ` · ${connectedWallet.balanceFormatted} ${connectedWallet.nativeSymbol}`
-                      : ''
-                  }`
-                : 'Connect Wallet'}
-            </span>
+            <Zap size={14} className={activeTab === 'workflows' && layoutMode !== 'terminal' ? 'text-white shrink-0' : 'text-amber-400 shrink-0'} />
+            <span>Workflows</span>
           </button>
+
+          {/* Connect Wallet Button + 1-Click Address Copy */}
+          {connectedWallet ? (
+            <div className="h-8 sm:h-9 rounded-lg font-semibold text-xs flex items-center bg-emerald-950/80 text-emerald-200 border border-emerald-500/70 overflow-hidden whitespace-nowrap shrink-0">
+              <button
+                id="header-connect-wallet-btn"
+                type="button"
+                onClick={() => openWalletModal('connect')}
+                className="h-full pl-2.5 sm:pl-3 pr-1.5 py-1 hover:bg-emerald-900/70 flex items-center space-x-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                title={`Connected: ${connectedWallet.address} (${connectedWallet.chainLabel})`}
+              >
+                <Wallet size={14} className="text-emerald-400 shrink-0" />
+                <span className="font-mono tabular-nums">
+                  {shortenWalletAddress(connectedWallet.address, 4, 4)}
+                </span>
+              </button>
+              <button
+                id="header-copy-wallet-address-btn"
+                type="button"
+                onClick={() => void handleCopyHeaderWalletAddress()}
+                className="h-full px-1.5 hover:bg-emerald-900 text-emerald-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                title={
+                  headerWalletCopied
+                    ? 'Copied wallet address!'
+                    : `Copy address (${connectedWallet.address})`
+                }
+                aria-label={
+                  headerWalletCopied ? 'Copied wallet address' : 'Copy connected wallet address'
+                }
+              >
+                {headerWalletCopied ? (
+                  <Check size={13} className="text-emerald-400" />
+                ) : (
+                  <Copy size={13} />
+                )}
+              </button>
+              {connectedWallet.balanceFormatted !== null && (
+                <button
+                  type="button"
+                  onClick={() => openWalletModal('connect')}
+                  className="h-full pl-1 pr-2.5 sm:pr-3 py-1 border-l border-emerald-500/35 hover:bg-emerald-900/70 font-mono tabular-nums text-emerald-200 transition-colors cursor-pointer whitespace-nowrap"
+                  title={`Connected: ${connectedWallet.address} (${connectedWallet.chainLabel})`}
+                >
+                  {connectedWallet.balanceFormatted} {connectedWallet.nativeSymbol}
+                </button>
+              )}
+            </div>
+          ) : (
+            <button
+              id="header-connect-wallet-btn"
+              type="button"
+              onClick={() => openWalletModal('connect')}
+              className="h-8 sm:h-9 px-2.5 sm:px-3 py-1 rounded-lg font-semibold text-xs flex items-center space-x-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 bg-neutral-900 hover:bg-neutral-800 text-emerald-300 border border-emerald-700/60 hover:border-emerald-500"
+              title="Connect EVM, Solana, or Bitcoin wallet"
+            >
+              <Wallet size={14} className="text-emerald-400 shrink-0" />
+              <span className="font-mono tabular-nums">Connect Wallet</span>
+            </button>
+          )}
 
           {/* Direct 1-Click Transfer Funds Button */}
           <button
@@ -1926,7 +2307,7 @@ export default function App() {
               : `flex flex-col overflow-hidden min-h-0 ${
                   layoutMode === 'terminal'
                     ? 'flex-1 h-full w-full'
-                    : 'flex-[13] min-h-[260px] lg:flex-1 lg:min-w-[320px] lg:h-full'
+                    : 'flex-[16] min-h-[320px] lg:flex-1 lg:min-w-[360px] lg:h-full'
                 }`
           }
           id="left-terminal-pane"
@@ -1956,6 +2337,7 @@ export default function App() {
             onRequestWalletAccounts={handleRequestWalletAccountsFromCli}
             onSignWalletMessage={handleSignWalletMessageFromCli}
             onSendWalletTransfer={handleSendWalletTransferFromCli}
+            onSendTokenTransfer={handleSendTokenTransfer}
             onCallWalletRpc={handleCallWalletRpcFromCli}
             onRefreshWalletBalance={handleRefreshWalletBalanceFromCli}
           />
@@ -1971,7 +2353,7 @@ export default function App() {
               e.preventDefault();
               setIsResizing(true);
             }}
-            onDoubleClick={() => setRightPaneWidth(380)}
+            onDoubleClick={() => setRightPaneWidth(340)}
             title="Drag to resize terminal output width (double-click to reset)"
             className="hidden lg:flex w-2 shrink-0 items-center justify-center cursor-col-resize group select-none"
             id="workspace-pane-resizer"
@@ -1989,7 +2371,7 @@ export default function App() {
               : `flex flex-col overflow-hidden min-h-0 ${
                   layoutMode === 'tools'
                     ? 'flex-1 h-full w-full'
-                    : 'flex-[7] min-h-[150px] w-full lg:shrink-0 lg:h-full'
+                    : 'flex-[6] min-h-[120px] w-full lg:shrink-0 lg:h-full'
                 }`
           }
           id="right-control-pane"
@@ -2926,8 +3308,11 @@ export default function App() {
         onRefreshDiscovery={refreshWalletDiscovery}
         connectedWallet={connectedWallet}
         connectingProviderId={connectingProviderId}
+        mmSdkQrUri={mmSdkQrUri}
         walletError={walletError}
         onConnectProvider={handleConnectWalletProvider}
+        onConnectMetaMaskSdk={handleConnectMetaMaskSdk}
+        onCancelMetaMaskSdk={handleCancelMetaMaskSdk}
         onConnectWatchOnly={handleConnectWatchOnlyWallet}
         onDisconnect={handleDisconnectWallet}
         onRefreshBalance={handleRefreshConnectedBalance}
@@ -2939,6 +3324,11 @@ export default function App() {
         onFetchTokenInfo={handleFetchErc20TokenInfo}
         onScanChainTokens={handleScanChainTokens}
         onSendTokenTransfer={handleSendTokenTransfer}
+        onCreateInAppWallet={handleCreateInAppSigner}
+        onImportInAppWallet={handleImportInAppSigner}
+        onBroadcastNativeWithKey={handleBroadcastNativeWithKey}
+        onBroadcastTokenWithKey={handleBroadcastTokenWithKey}
+        onClearSavedLocalSigner={handleClearSavedLocalSigner}
         onSignChallenge={handleSignWalletMessage}
         signing={signingWallet}
         onLogWalletToTerminal={handleLogWalletToTerminal}

@@ -1297,7 +1297,7 @@ export default function Dashboard({
                     </button>
                     <span className="px-2.5 py-1.5 text-neutral-200 font-bold font-mono tabular-nums">{fontSize}px</span>
                     <button 
-                      onClick={() => setFontSize(Math.min(22, fontSize + 1))}
+                      onClick={() => setFontSize(Math.min(28, fontSize + 1))}
                       className="px-2 py-1.5 hover:bg-neutral-800 text-neutral-300 font-bold cursor-pointer"
                       title="Larger"
                     >

@@ -1,10 +1,15 @@
 import { validateWalletAddress } from './walletValidator';
+import {
+  loadSavedLocalSigner,
+  createInAppEip1193Provider
+} from './localWalletProvider';
 
 export type WalletEcosystem = 'evm' | 'solana' | 'bitcoin';
 
 export type WalletProviderKind =
   | 'eip6963'
   | 'window-ethereum'
+  | 'in-app-signer'
   | 'phantom'
   | 'solflare'
   | 'unisat'
@@ -321,6 +326,15 @@ export function isEmbeddedIframe(): boolean {
   }
 }
 
+export function isSafariBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return (
+    /Safari/i.test(ua) &&
+    !/Chrome|CriOS|Chromium|Edg|EdgiOS|OPR|Firefox|FxiOS|Brave|MetaMaskMobile/i.test(ua)
+  );
+}
+
 export function isMetaMaskProvider(provider: DiscoveredWalletProvider): boolean {
   const rdns = (provider.rdns || '').toLowerCase();
   return (
@@ -337,16 +351,36 @@ export function getMetaMaskDeepLink(): string {
   return `https://metamask.app.link/dapp/${stripped}`;
 }
 
+export function normalizeChainIdHex(chainId?: string): string {
+  const raw = (chainId || '').trim().toLowerCase();
+  if (!raw) return '0x1';
+  if (/^0x[0-9a-f]+$/.test(raw)) {
+    try {
+      const parsed = BigInt(raw);
+      return parsed > 0n ? `0x${parsed.toString(16)}` : '0x1';
+    } catch {
+      return '0x1';
+    }
+  }
+  if (/^\d+$/.test(raw)) {
+    try {
+      const parsed = BigInt(raw);
+      return parsed > 0n ? `0x${parsed.toString(16)}` : '0x1';
+    } catch {
+      return '0x1';
+    }
+  }
+  return raw;
+}
+
 export function getMetaMaskSendDeepLink(params: {
   to: string;
   chainId?: string;
   valueWei?: bigint;
 }): string {
   const cleanTo = normalizeWalletAddressInput(params.to);
-  const normalizedChain = (params.chainId || '0x1').toLowerCase();
-  const numericChainId = normalizedChain.startsWith('0x')
-    ? parseInt(normalizedChain, 16)
-    : parseInt(normalizedChain, 10);
+  const normalizedChain = normalizeChainIdHex(params.chainId);
+  const numericChainId = parseInt(normalizedChain, 16);
   const chainSuffix = Number.isFinite(numericChainId) && numericChainId > 0 ? `@${numericChainId}` : '';
   const query =
     params.valueWei && params.valueWei > 0n ? `?value=${params.valueWei.toString()}` : '';
@@ -394,8 +428,15 @@ export function normalizeWalletAddressInput(raw: string): string {
   return clean;
 }
 
+export function getEvmRpcUrlsForChain(chainId?: string): string[] {
+  const meta = getEvmChainMeta(chainId);
+  return Array.from(
+    new Set([meta.rpcUrl, ...(EVM_RPC_FALLBACKS[meta.chainId] || [])].filter(Boolean))
+  );
+}
+
 export function getEvmChainMeta(chainId?: string): EvmChainMeta {
-  const normalized = (chainId || '0x1').toLowerCase();
+  const normalized = normalizeChainIdHex(chainId);
   if (EVM_SUPPORTED_CHAINS[normalized]) {
     return EVM_SUPPORTED_CHAINS[normalized];
   }
@@ -415,7 +456,10 @@ export function getEvmChainMeta(chainId?: string): EvmChainMeta {
 export function resolveEvmChainAlias(input: string): EvmChainMeta | null {
   const q = input.trim().toLowerCase();
   if (!q) return null;
-  if (EVM_SUPPORTED_CHAINS[q]) return EVM_SUPPORTED_CHAINS[q];
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(q)) {
+    const canonical = normalizeChainIdHex(q);
+    if (EVM_SUPPORTED_CHAINS[canonical]) return EVM_SUPPORTED_CHAINS[canonical];
+  }
 
   const aliasMap: Record<string, string> = {
     eth: '0x1',
@@ -683,38 +727,40 @@ export async function discoverInjectedWallets(): Promise<DiscoveredWalletProvide
   const discovered: DiscoveredWalletProvider[] = [];
   const win = getInjectedWindow();
 
-  // 1. EIP-6963 multi-wallet discovery
+  // 1. EIP-6963 multi-wallet discovery (skip dispatching requestProvider inside embedded iframes to avoid WebKit extension errors)
   const eip6963Seen = new Map<string, Eip6963ProviderDetail>();
-  await new Promise<void>((resolve) => {
-    const onAnnounce = (event: Event) => {
-      try {
-        const detail = (event as CustomEvent<Eip6963ProviderDetail>).detail;
-        if (detail?.info?.uuid && detail?.provider) {
-          eip6963Seen.set(detail.info.uuid, detail);
-        }
-      } catch {
-        // Ignore malformed third-party provider announcement events
-      }
-    };
-    try {
-      window.addEventListener('eip6963:announceProvider', onAnnounce);
-      Promise.resolve().then(() => {
+  if (!isEmbeddedIframe()) {
+    await new Promise<void>((resolve) => {
+      const onAnnounce = (event: Event) => {
         try {
-          window.dispatchEvent(new Event('eip6963:requestProvider'));
+          const detail = (event as CustomEvent<Eip6963ProviderDetail>).detail;
+          if (detail?.info?.uuid && detail?.provider) {
+            eip6963Seen.set(detail.info.uuid, detail);
+          }
         } catch {
-          // Ignore sandboxed / WebKit extension dispatch issues
+          // Ignore malformed third-party provider announcement events
         }
-      });
-    } catch {
-      // Ignore sandboxed / WebKit extension listener issues
-    }
-    setTimeout(() => {
+      };
       try {
-        window.removeEventListener('eip6963:announceProvider', onAnnounce);
-      } catch {}
-      resolve();
-    }, 180);
-  });
+        window.addEventListener('eip6963:announceProvider', onAnnounce);
+        Promise.resolve().then(() => {
+          try {
+            window.dispatchEvent(new Event('eip6963:requestProvider'));
+          } catch {
+            // Ignore sandboxed / WebKit extension dispatch issues
+          }
+        });
+      } catch {
+        // Ignore sandboxed / WebKit extension listener issues
+      }
+      setTimeout(() => {
+        try {
+          window.removeEventListener('eip6963:announceProvider', onAnnounce);
+        } catch {}
+        resolve();
+      }, 180);
+    });
+  }
 
   for (const detail of eip6963Seen.values()) {
     discovered.push({
@@ -811,11 +857,26 @@ export async function discoverInjectedWallets(): Promise<DiscoveredWalletProvide
     }
   }
 
-  // Sort MetaMask first among EVM providers
+  // 1c. In-App Web3 Signer (Private Key or Seed Phrase saved in local session)
+  const localSigner = loadSavedLocalSigner();
+  if (localSigner) {
+    const localProv = createInAppEip1193Provider(localSigner);
+    discovered.push({
+      id: 'local:in-app-signer',
+      name: `${localSigner.label} (In-App Live Signer)`,
+      ecosystem: 'evm',
+      providerKind: 'in-app-signer',
+      installed: true,
+      rdns: 'in-app.signer',
+      rawProvider: localProv
+    });
+  }
+
+  // Sort In-App Signer and MetaMask first among EVM providers
   discovered.sort((a, b) => {
-    const aMm = a.ecosystem === 'evm' && isMetaMaskProvider(a) ? 0 : 1;
-    const bMm = b.ecosystem === 'evm' && isMetaMaskProvider(b) ? 0 : 1;
-    return aMm - bMm;
+    const aPriority = a.providerKind === 'in-app-signer' ? 0 : a.ecosystem === 'evm' && isMetaMaskProvider(a) ? 1 : 2;
+    const bPriority = b.providerKind === 'in-app-signer' ? 0 : b.ecosystem === 'evm' && isMetaMaskProvider(b) ? 1 : 2;
+    return aPriority - bPriority;
   });
 
   // 2. Solana providers (Phantom, Solflare)
@@ -960,7 +1021,7 @@ export async function callEvmRpc<T = unknown>(
   chainId = '0x1',
   evmProvider?: Eip1193Provider
 ): Promise<T> {
-  const normalizedChainId = (chainId || '0x1').toLowerCase();
+  const normalizedChainId = normalizeChainIdHex(chainId);
 
   if (evmProvider?.request) {
     try {
@@ -970,7 +1031,7 @@ export async function callEvmRpc<T = unknown>(
         2500,
         'Injected wallet RPC timed out'
       )) as string | undefined;
-      if (!providerChain || providerChain.toLowerCase() === normalizedChainId) {
+      if (!providerChain || normalizeChainIdHex(providerChain) === normalizedChainId) {
         return (await withWalletTimeout(
           evmProvider.request({ method, params }),
           4000,
@@ -1002,13 +1063,15 @@ export async function scanEvmChainBalances(
   activeProviderChainId?: string
 ): Promise<EvmChainBalanceSummary[]> {
   const chains = Object.values(EVM_SUPPORTED_CHAINS);
-  const normalizedActiveChain = activeProviderChainId?.toLowerCase();
+  const normalizedActiveChain = activeProviderChainId
+    ? normalizeChainIdHex(activeProviderChainId)
+    : undefined;
 
   const results = await Promise.all(
     chains.map(async (chain): Promise<EvmChainBalanceSummary | null> => {
       try {
         const useProv =
-          evmProvider && normalizedActiveChain === chain.chainId.toLowerCase()
+          evmProvider && normalizedActiveChain === normalizeChainIdHex(chain.chainId)
             ? evmProvider
             : undefined;
         const hexBal = await callEvmRpc<string>(
@@ -1049,7 +1112,7 @@ export function pickFundedEvmChain(
   });
   if (funded.length === 0) return null;
 
-  const mainnetFunded = funded.filter((b) => b.chainId.toLowerCase() !== '0xaa36a7');
+  const mainnetFunded = funded.filter((b) => normalizeChainIdHex(b.chainId) !== '0xaa36a7');
   const pool = mainnetFunded.length > 0 ? mainnetFunded : funded;
   return pool.reduce((best, cur) =>
     BigInt(cur.balanceWeiStr) > BigInt(best.balanceWeiStr) ? cur : best
@@ -1095,7 +1158,7 @@ export async function scanChainTokenBalances(
   ownerAddress: string,
   rawProvider?: unknown
 ): Promise<Erc20TokenBalanceInfo[]> {
-  const normalizedChain = (chainId || '0x1').toLowerCase();
+  const normalizedChain = normalizeChainIdHex(chainId);
   const presets = COMMON_EVM_TOKENS[normalizedChain] || [];
   if (presets.length === 0) return [];
 
@@ -1465,11 +1528,11 @@ export async function switchEvmWalletChain(
   if (!evm?.request) {
     throw new Error('Active EVM provider does not support chain switching.');
   }
-  const normalizedTarget = targetChainId.toLowerCase();
+  const normalizedTarget = normalizeChainIdHex(targetChainId);
   try {
     await evm.request({
       method: 'wallet_switchEthereumChain',
-      params: [{ chainId: targetChainId }]
+      params: [{ chainId: normalizedTarget }]
     });
   } catch (err) {
     const code = (err as { code?: number; data?: { originalError?: { code?: number } } })?.code ??
@@ -1500,13 +1563,21 @@ export async function switchEvmWalletChain(
   }
 
   try {
-    const confirmedChain = (await withWalletTimeout(
+    let confirmedChain = (await withWalletTimeout(
       evm.request({ method: 'eth_chainId' }),
       2000,
       'MetaMask did not confirm network change.'
     )) as string | undefined;
-    if (confirmedChain && confirmedChain.toLowerCase() !== normalizedTarget) {
-      const meta = getEvmChainMeta(targetChainId);
+    if (confirmedChain && normalizeChainIdHex(confirmedChain) !== normalizedTarget) {
+      await new Promise((r) => setTimeout(r, 120));
+      confirmedChain = (await withWalletTimeout(
+        evm.request({ method: 'eth_chainId' }),
+        1500,
+        'MetaMask did not confirm network change.'
+      )) as string | undefined;
+    }
+    if (confirmedChain && normalizeChainIdHex(confirmedChain) !== normalizedTarget) {
+      const meta = getEvmChainMeta(normalizedTarget);
       throw new Error(`Wallet stayed on chain ${confirmedChain} instead of switching to ${meta.name}.`);
     }
   } catch (verifyErr) {
@@ -1534,7 +1605,7 @@ async function ensureEvmProviderChainAndAccount(
     throw err;
   }
 
-  if (providerChain && providerChain.toLowerCase() !== meta.chainId.toLowerCase()) {
+  if (providerChain && normalizeChainIdHex(providerChain) !== normalizeChainIdHex(meta.chainId)) {
     await switchEvmWalletChain(evm, meta.chainId);
   }
 
@@ -1623,7 +1694,7 @@ export async function signMessageWithConnectedWallet(
 
 /**
  * Computes exact live balance, gas price, fee estimate, and max sweepable native amount
- * (balance - gas fee with safety headroom) for transferring everything over cleanly.
+ * (balance - gas fee with EIP-1559 headroom) for transferring everything over cleanly.
  */
 export async function estimateNativeEvmTransferSweep(
   fromAddress: string,
@@ -1634,16 +1705,23 @@ export async function estimateNativeEvmTransferSweep(
   const evm = rawProvider as Eip1193Provider | undefined;
   const meta = getEvmChainMeta(chainId);
 
-  const [balHex, gasPriceHex] = await Promise.all([
-    callEvmRpc<string>('eth_getBalance', [fromAddress, 'latest'], chainId, evm),
-    callEvmRpc<string>('eth_gasPrice', [], chainId, evm).catch(() => '0x0')
+  const [balHex, gasPriceHex, priorityFeeHex] = await Promise.all([
+    callEvmRpc<string>('eth_getBalance', [fromAddress, 'latest'], meta.chainId, evm),
+    callEvmRpc<string>('eth_gasPrice', [], meta.chainId, evm).catch(() => '0x0'),
+    callEvmRpc<string>('eth_maxPriorityFeePerGas', [], meta.chainId, evm).catch(() => '0x0')
   ]);
 
   const balanceWei = parseHexBigInt(balHex, 0n);
   const parsedGasPrice = parseHexBigInt(gasPriceHex, 0n);
+  const parsedPriority = parseHexBigInt(priorityFeeHex, 0n);
   const fallbackGasPrice =
     meta.chainId === '0x1' ? 15_000_000_000n : 100_000_000n;
-  const gasPriceWei = parsedGasPrice > 0n ? parsedGasPrice : fallbackGasPrice;
+  const baseOrSpotGasPrice = parsedGasPrice > 0n ? parsedGasPrice : fallbackGasPrice;
+  const effectiveGasPrice =
+    parsedPriority > 0n && parsedPriority < baseOrSpotGasPrice * 3n
+      ? baseOrSpotGasPrice + parsedPriority / 2n
+      : baseOrSpotGasPrice;
+  const gasPriceWei = baseOrSpotGasPrice;
   let gasLimit = 21_000n;
 
   const cleanTo = normalizeWalletAddressInput(toAddress);
@@ -1657,7 +1735,7 @@ export async function estimateNativeEvmTransferSweep(
       const estHex = await callEvmRpc<string>(
         'eth_estimateGas',
         [{ from: fromAddress, to: cleanTo, value: '0x0' }],
-        chainId,
+        meta.chainId,
         evm
       );
       const est = parseHexBigInt(estHex, 21_000n);
@@ -1669,9 +1747,9 @@ export async function estimateNativeEvmTransferSweep(
     }
   }
 
-  const estimatedFeeWei = gasLimit * gasPriceWei;
-  // Add 20% fee buffer so EIP-1559 maxFeePerGas volatility doesn't block a max sweep
-  const bufferedFeeWei = (estimatedFeeWei * 120n) / 100n;
+  const estimatedFeeWei = gasLimit * effectiveGasPrice;
+  // Add 35% EIP-1559 maxFeePerGas / L2 L1-data fee headroom so sweeps succeed in MetaMask
+  const bufferedFeeWei = (estimatedFeeWei * 135n) / 100n;
   const maxSendableWei = balanceWei > bufferedFeeWei ? balanceWei - bufferedFeeWei : 0n;
 
   return {
@@ -1875,13 +1953,19 @@ export async function sendErc20TokenTransfer(params: {
   if (!destCheck.valid || destCheck.network !== 'ethereum') {
     throw new Error('Destination must be a valid Ethereum/EVM (0x...) address.');
   }
+  const cleanToken = normalizeWalletAddressInput(params.tokenAddress);
+  const tokenCheck = validateWalletAddress(cleanToken);
+  if (!tokenCheck.valid || tokenCheck.network !== 'ethereum') {
+    throw new Error('Token contract must be a valid Ethereum/EVM (0x...) address.');
+  }
   if (params.amountRaw <= 0n) {
     throw new Error('Token balance to transfer must be greater than zero.');
   }
 
+  const meta = getEvmChainMeta(params.chainId);
   const verifiedSender = await ensureEvmProviderChainAndAccount(
     evm,
-    params.chainId || '0x1',
+    meta.chainId,
     params.from
   );
 
@@ -1891,7 +1975,7 @@ export async function sendErc20TokenTransfer(params: {
     params: [
       {
         from: verifiedSender,
-        to: normalizeWalletAddressInput(params.tokenAddress),
+        to: cleanToken,
         data
       }
     ]
@@ -1901,7 +1985,6 @@ export async function sendErc20TokenTransfer(params: {
     throw new Error('Wallet did not return a transaction hash.');
   }
 
-  const meta = getEvmChainMeta(params.chainId);
   return {
     txHash,
     explorerTxUrl: `${meta.explorerUrl}/tx/${txHash}`
@@ -2043,11 +2126,161 @@ export function clearPersistedWalletConnection(): void {
 /**
  * Checks whether any injected EVM wallet extension already has an authorized
  * connection for `targetAddress` (or any account) using silent `eth_accounts`
- * without triggering a popup prompt.
+ * without triggering a popup prompt or waking EIP-6963 listeners if skipped.
  */
-export async function findAuthorizedEvmProviderQuietly(
+async function matchAuthorizedEvmAccounts(
+  evm: Eip1193Provider,
+  providerId: string,
+  providerName: string,
   targetAddress?: string,
   requireExactMatch = false
+): Promise<{
+  wallet: ConnectedWalletState;
+  rawProvider: Eip1193Provider;
+} | null> {
+  if (!evm || typeof safeReadWinProp(evm, 'request') !== 'function') return null;
+  try {
+    const accountsRes = await withWalletTimeout(
+      Promise.resolve().then(() => evm.request({ method: 'eth_accounts' })),
+      1500,
+      'Silent eth_accounts check timed out.'
+    );
+    const accounts = Array.isArray(accountsRes) ? (accountsRes as string[]) : [];
+    const validAccounts = accounts.filter((a): a is string => typeof a === 'string' && Boolean(a));
+    if (validAccounts.length === 0) return null;
+    const exactMatch = targetAddress
+      ? validAccounts.find((a) => a.toLowerCase() === targetAddress.toLowerCase())
+      : undefined;
+    if (requireExactMatch && targetAddress && !exactMatch) {
+      return null;
+    }
+    const matched = exactMatch || validAccounts[0];
+    const chainIdRaw = await withWalletTimeout(
+      Promise.resolve().then(() => evm.request({ method: 'eth_chainId' })),
+      1500,
+      'Silent eth_chainId check timed out.'
+    ).catch(() => '0x1');
+    const chainId = typeof chainIdRaw === 'string' && chainIdRaw ? chainIdRaw : '0x1';
+    const meta = getEvmChainMeta(chainId);
+    return {
+      rawProvider: evm,
+      wallet: {
+        ecosystem: 'evm',
+        providerId,
+        providerName,
+        address: matched,
+        accounts: validAccounts,
+        chainId: meta.chainId,
+        chainLabel: meta.name,
+        nativeSymbol: meta.symbol,
+        balanceFormatted: null,
+        balanceLoading: true,
+        connectedAt: new Date().toISOString(),
+        isWatchOnly: false,
+        preferredLive: true
+      }
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function findAuthorizedInAppSignerQuietly(
+  targetAddress?: string,
+  requireExactMatch = false,
+  preferredChainId = '0x1'
+): {
+  wallet: ConnectedWalletState;
+  rawProvider: Eip1193Provider;
+} | null {
+  try {
+    const localSigner = loadSavedLocalSigner();
+    if (!localSigner) return null;
+    if (
+      requireExactMatch &&
+      targetAddress &&
+      localSigner.address.toLowerCase() !== targetAddress.toLowerCase()
+    ) {
+      return null;
+    }
+    const meta = getEvmChainMeta(preferredChainId);
+    const prov = createInAppEip1193Provider(localSigner, meta.chainId);
+    return {
+      rawProvider: prov,
+      wallet: {
+        ecosystem: 'evm',
+        providerId: 'local:in-app-signer',
+        providerName: `${localSigner.label} (In-App Live Signer)`,
+        address: localSigner.address,
+        accounts: [localSigner.address],
+        chainId: meta.chainId,
+        chainLabel: meta.name,
+        nativeSymbol: meta.symbol,
+        balanceFormatted: null,
+        balanceLoading: true,
+        connectedAt: new Date().toISOString(),
+        isWatchOnly: false,
+        preferredLive: true
+      }
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function findAuthorizedWindowEthereumQuietly(
+  targetAddress?: string,
+  requireExactMatch = false,
+  preferredChainId = '0x1'
+): Promise<{
+  wallet: ConnectedWalletState;
+  rawProvider: Eip1193Provider;
+} | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const win = getInjectedWindow();
+    const winEth = safeReadWinProp<Eip1193Provider>(win, 'ethereum');
+    if (winEth) {
+      const subs = safeReadWinProp<unknown>(winEth, 'providers');
+      if (Array.isArray(subs)) {
+        for (let i = 0; i < subs.length; i++) {
+          const sub = subs[i] as Eip1193Provider;
+          const name = detectLegacyEvmProviderName(sub);
+          const match = await matchAuthorizedEvmAccounts(
+            sub,
+            `window:ethereum:${name.toLowerCase().replace(/\s+/g, '-')}:${i}`,
+            name,
+            targetAddress,
+            requireExactMatch
+          );
+          if (match) return match;
+        }
+      }
+      const winMatch = await matchAuthorizedEvmAccounts(
+        winEth,
+        'window:ethereum',
+        detectLegacyEvmProviderName(winEth),
+        targetAddress,
+        requireExactMatch
+      );
+      if (winMatch) return winMatch;
+    }
+
+    // Upgrade to saved In-App Signer if its address matches targetAddress
+    if (targetAddress) {
+      const localMatch = findAuthorizedInAppSignerQuietly(targetAddress, true, preferredChainId);
+      if (localMatch) return localMatch;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function findAuthorizedEvmProviderQuietly(
+  targetAddress?: string,
+  requireExactMatch = false,
+  preferredChainId = '0x1'
 ): Promise<{
   wallet: ConnectedWalletState;
   rawProvider: Eip1193Provider;
@@ -2056,52 +2289,20 @@ export async function findAuthorizedEvmProviderQuietly(
     const providers = await discoverInjectedWallets();
     const evmProviders = providers.filter((p) => p.ecosystem === 'evm' && p.rawProvider);
     for (const prov of evmProviders) {
-      const evm = prov.rawProvider as Eip1193Provider;
-      if (!evm || typeof evm.request !== 'function') continue;
-      try {
-        const accountsRes = await withWalletTimeout(
-          Promise.resolve().then(() => evm.request({ method: 'eth_accounts' })),
-          1500,
-          'Silent eth_accounts check timed out.'
-        );
-        const accounts = Array.isArray(accountsRes) ? (accountsRes as string[]) : [];
-        const validAccounts = accounts.filter((a): a is string => typeof a === 'string' && Boolean(a));
-        if (validAccounts.length === 0) continue;
-        const exactMatch = targetAddress
-          ? validAccounts.find((a) => a.toLowerCase() === targetAddress.toLowerCase())
-          : undefined;
-        if (requireExactMatch && targetAddress && !exactMatch) {
-          continue;
-        }
-        const matched = exactMatch || validAccounts[0];
-        const chainIdRaw = await withWalletTimeout(
-          Promise.resolve().then(() => evm.request({ method: 'eth_chainId' })),
-          1500,
-          'Silent eth_chainId check timed out.'
-        ).catch(() => '0x1');
-        const chainId = typeof chainIdRaw === 'string' && chainIdRaw ? chainIdRaw : '0x1';
-        const meta = getEvmChainMeta(chainId);
-        return {
-          rawProvider: evm,
-          wallet: {
-            ecosystem: 'evm',
-            providerId: prov.id,
-            providerName: prov.name,
-            address: matched,
-            accounts: validAccounts,
-            chainId: meta.chainId,
-            chainLabel: meta.name,
-            nativeSymbol: meta.symbol,
-            balanceFormatted: null,
-            balanceLoading: true,
-            connectedAt: new Date().toISOString(),
-            isWatchOnly: false,
-            preferredLive: true
-          }
-        };
-      } catch {
-        // Provider unavailable or silent query blocked
+      if (prov.id === 'local:in-app-signer') {
+        if (!targetAddress) continue;
+        const localMatch = findAuthorizedInAppSignerQuietly(targetAddress, true, preferredChainId);
+        if (localMatch) return localMatch;
+        continue;
       }
+      const match = await matchAuthorizedEvmAccounts(
+        prov.rawProvider as Eip1193Provider,
+        prov.id,
+        prov.name,
+        targetAddress,
+        requireExactMatch
+      );
+      if (match) return match;
     }
   } catch {}
   return null;

@@ -70,7 +70,14 @@ import {
   SlidersHorizontal,
   Bookmark,
   Search,
-  Wallet
+  Wallet,
+  Radar,
+  Globe,
+  Lock,
+  Activity,
+  Wrench,
+  Zap,
+  Play
 } from 'lucide-react';
 import {
   ConnectedWalletState,
@@ -120,6 +127,16 @@ interface TerminalProps {
     amountFormatted: string;
     symbol: string;
   }>;
+  onSendTokenTransfer?: (params: {
+    to: string;
+    tokenAddress: string;
+    amountRaw: bigint;
+    symbol: string;
+    amountFormatted: string;
+  }) => Promise<{
+    txHash: string;
+    explorerTxUrl: string;
+  }>;
   onCallWalletRpc?: (method: string, params: unknown[]) => Promise<unknown>;
   onRefreshWalletBalance?: () => Promise<string | null>;
 }
@@ -149,6 +166,7 @@ export default function Terminal({
   onRequestWalletAccounts,
   onSignWalletMessage,
   onSendWalletTransfer,
+  onSendTokenTransfer,
   onCallWalletRpc,
   onRefreshWalletBalance
 }: TerminalProps) {
@@ -181,7 +199,12 @@ export default function Terminal({
   const [altActive, setAltActive] = useState(false);
 
   // Screen sizing & copy/paste transfer UI states
-  const [showAccessoryBar, setShowAccessoryBar] = useState(true);
+  const [showAccessoryBar, setShowAccessoryBar] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : true
+  );
+  const [showQuickCommandBar, setShowQuickCommandBar] = useState(true);
+  const [quickTarget, setQuickTarget] = useState('');
+  const [activeQuickToolId, setActiveQuickToolId] = useState<string | null>(null);
   const [expandedOutput, setExpandedOutput] = useState<HistoryItem | null>(null);
   const [viewerWrapLines, setViewerWrapLines] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -220,6 +243,7 @@ export default function Terminal({
     onRequestWalletAccounts,
     onSignWalletMessage,
     onSendWalletTransfer,
+    onSendTokenTransfer,
     onCallWalletRpc,
     onRefreshWalletBalance
   });
@@ -232,6 +256,7 @@ export default function Terminal({
     onRequestWalletAccounts,
     onSignWalletMessage,
     onSendWalletTransfer,
+    onSendTokenTransfer,
     onCallWalletRpc,
     onRefreshWalletBalance
   };
@@ -732,6 +757,7 @@ export default function Terminal({
             (async () => {
               throw new Error('Wallet transfer handler unavailable');
             }),
+          onSendTokenTransfer: actions.onSendTokenTransfer,
           onCallWalletRpc:
             actions.onCallWalletRpc ||
             (async () => {
@@ -1362,6 +1388,120 @@ export default function Terminal({
   const handleCommandSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     runDirectCommand(input);
+  };
+
+  const quickActionTools = useMemo(() => {
+    const cleanTarget = quickTarget.trim();
+    const hostTarget = cleanTarget
+      ? cleanTarget.replace(/^https?:\/\//i, '').split('/')[0] || 'scanme.nmap.org'
+      : 'scanme.nmap.org';
+    const urlTarget = cleanTarget
+      ? cleanTarget.startsWith('http://') || cleanTarget.startsWith('https://')
+        ? cleanTarget
+        : `https://${cleanTarget}`
+      : 'https://example.com';
+    const whoisTarget = cleanTarget
+      ? cleanTarget.replace(/^https?:\/\//i, '').split('/')[0] || 'example.com'
+      : 'example.com';
+    const pingTarget = cleanTarget
+      ? cleanTarget.replace(/^https?:\/\//i, '').split('/')[0] || '8.8.8.8'
+      : '8.8.8.8';
+
+    return [
+      {
+        id: 'nmap',
+        label: 'nmap',
+        command: `nmap -sT --top-ports 20 ${hostTarget}`,
+        requiredPkg: 'nmap',
+        title: `Run TCP port scan: nmap -sT --top-ports 20 ${hostTarget}`,
+        accentClass:
+          'text-cyan-200 border-cyan-700/60 bg-cyan-950/45 hover:bg-cyan-900/70 hover:border-cyan-500/80',
+        Icon: Radar
+      },
+      {
+        id: 'curl',
+        label: 'curl',
+        command: `curl -I ${urlTarget}`,
+        requiredPkg: 'curl',
+        title: `Inspect HTTP headers: curl -I ${urlTarget}`,
+        accentClass:
+          'text-emerald-200 border-emerald-700/60 bg-emerald-950/45 hover:bg-emerald-900/70 hover:border-emerald-500/80',
+        Icon: Globe
+      },
+      {
+        id: 'openssl',
+        label: 'openssl',
+        command: 'openssl rand -hex 32',
+        requiredPkg: 'openssl',
+        title: 'Generate 256-bit cryptographic hex key: openssl rand -hex 32',
+        accentClass:
+          'text-amber-200 border-amber-700/60 bg-amber-950/45 hover:bg-amber-900/70 hover:border-amber-500/80',
+        Icon: Lock
+      },
+      {
+        id: 'whois',
+        label: 'whois',
+        command: `whois ${whoisTarget}`,
+        requiredPkg: 'whois',
+        title: `Domain & WHOIS lookup: whois ${whoisTarget}`,
+        accentClass:
+          'text-indigo-200 border-indigo-700/60 bg-indigo-950/45 hover:bg-indigo-900/70 hover:border-indigo-500/80',
+        Icon: Search
+      },
+      {
+        id: 'tcpdump',
+        label: 'tcpdump',
+        command: 'tcpdump -c 5',
+        requiredPkg: 'tcpdump',
+        title: 'Capture packet sample: tcpdump -c 5',
+        accentClass:
+          'text-sky-200 border-sky-700/60 bg-sky-950/45 hover:bg-sky-900/70 hover:border-sky-500/80',
+        Icon: Activity
+      },
+      {
+        id: 'ping',
+        label: 'ping',
+        command: `ping ${pingTarget}`,
+        requiredPkg: undefined,
+        title: `ICMP latency probe: ping ${pingTarget}`,
+        accentClass:
+          'text-neutral-200 border-neutral-700 bg-neutral-900 hover:bg-neutral-800 hover:border-neutral-500',
+        Icon: Zap
+      },
+      {
+        id: 'ps',
+        label: 'ps',
+        command: 'ps',
+        requiredPkg: undefined,
+        title: 'List active processes: ps',
+        accentClass:
+          'text-neutral-200 border-neutral-700 bg-neutral-900 hover:bg-neutral-800 hover:border-neutral-500',
+        Icon: Play
+      }
+    ];
+  }, [quickTarget]);
+
+  const handleRunQuickTool = (tool: {
+    id: string;
+    label: string;
+    command: string;
+    requiredPkg?: string;
+  }) => {
+    setExpandedOutput(null);
+    setReplMode(null);
+    setActiveQuickToolId(tool.id);
+    window.setTimeout(() => {
+      setActiveQuickToolId((prev) => (prev === tool.id ? null : prev));
+    }, 350);
+
+    if (tool.requiredPkg && !installedPackagesRef.current.includes(tool.requiredPkg)) {
+      runDirectCommand(`apk add ${tool.requiredPkg}`);
+    }
+    runDirectCommand(tool.command);
+    setFlashLatestEntry(true);
+    window.setTimeout(() => setFlashLatestEntry(false), 900);
+    showToast(`$ ${tool.command}`);
+    focusInput();
   };
 
   const handleReplSubmit = (e: React.FormEvent) => {
@@ -1995,208 +2135,297 @@ export default function Terminal({
       onClick={focusInput}
       style={{ fontFamily: theme.font }}
     >
-      {/* Terminal Titlebar with Screen Sizing & Copy/Paste Controls */}
-      <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-neutral-800/80 bg-neutral-900/90 text-neutral-300 select-none text-xs shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
-          <div className="hidden xl:flex items-center space-x-1.5 mr-0.5">
-            <div className="w-2.5 h-2.5 rounded-full bg-red-500/80"></div>
-            <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/80"></div>
-            <div className="w-2.5 h-2.5 rounded-full bg-green-500/80"></div>
-          </div>
-          <span className="font-semibold text-neutral-200 whitespace-nowrap">
-            {replMode === 'nano' ? `nano ${nanoFile}` : replMode === 'htop' ? 'htop' : 'sh'}
-          </span>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              window.dispatchEvent(new CustomEvent('ish:open-root-menu'));
-            }}
-            className="text-[11px] px-2 py-0.5 rounded bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 font-bold border border-emerald-700/60 hover:border-emerald-500 flex items-center space-x-1 cursor-pointer transition-all active:scale-95 whitespace-nowrap shrink-0"
-            title="Open Root Environment & Privilege Menu"
-            id="terminal-titlebar-root-menu-btn"
-          >
-            <span>root@ish</span>
-          </button>
-          <span className="hidden xl:inline text-[11px] text-neutral-400 font-mono font-semibold bg-neutral-950 px-2 py-0.5 rounded border border-neutral-800 max-w-[130px] truncate">
-            {cwd}
-          </span>
-          <button
-            type="button"
-            id="terminal-wallet-pill"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenWalletModal?.('connect');
-            }}
-            className={`text-[11px] px-2 py-0.5 rounded font-mono font-semibold border flex items-center space-x-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
-              connectedWallet
-                ? 'bg-orange-950/80 hover:bg-orange-900/90 text-orange-200 border-orange-500/60'
-                : 'bg-neutral-950 hover:bg-neutral-800 text-neutral-400 hover:text-orange-200 border-neutral-700'
-            }`}
-            title={
-              connectedWallet
-                ? `Linked $WALLET=${connectedWallet.address} (${connectedWallet.chainLabel}) — click to manage`
-                : 'Link MetaMask / Web3 wallet to terminal $WALLET commands'
-            }
-          >
-            <Wallet size={11} className={connectedWallet ? 'text-orange-400' : 'text-neutral-500'} />
-            <span>
-              {connectedWallet
-                ? `$WALLET:${shortenWalletAddress(connectedWallet.address, 4, 3)}`
-                : 'Wallet'}
+      {/* Terminal Header: Titlebar Controls + Quick-Action Command Bar */}
+      <div
+        id="terminal-header"
+        className="border-b border-neutral-800/80 bg-neutral-900/90 text-neutral-300 select-none shrink-0"
+      >
+        <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 text-xs overflow-x-auto">
+          <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+            <div className="hidden xl:flex items-center space-x-1.5 mr-0.5">
+              <div className="w-2.5 h-2.5 rounded-full bg-red-500/80"></div>
+              <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/80"></div>
+              <div className="w-2.5 h-2.5 rounded-full bg-green-500/80"></div>
+            </div>
+            <span className="font-semibold text-neutral-200 whitespace-nowrap">
+              {replMode === 'nano' ? `nano ${nanoFile}` : replMode === 'htop' ? 'htop' : 'sh'}
             </span>
-          </button>
-          {transferToast && (
-            <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-900/90 text-emerald-200 border border-emerald-500/60 font-sans font-semibold whitespace-nowrap">
-              {transferToast}
-            </span>
-          )}
-        </div>
-
-        {/* Right Control Strip: Copy, Paste, Import, Clipboard Hub, Log, Text Zoom, Keys Toggle, Expand Screen */}
-        <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            id="terminal-titlebar-copy-btn"
-            onClick={handleCopyCurrentOrLast}
-            className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 transition-all cursor-pointer border whitespace-nowrap shrink-0 ${
-              copiedId === 'top-copy'
-                ? 'bg-emerald-900/80 text-emerald-200 border-emerald-500'
-                : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border-neutral-600/80'
-            }`}
-            title="Copy selected text or latest command result"
-          >
-            {copiedId === 'top-copy' ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
-            <span className="hidden sm:inline">{copiedId === 'top-copy' ? 'Copied' : 'Copy'}</span>
-          </button>
-
-          <button
-            type="button"
-            id="terminal-titlebar-paste-btn"
-            onClick={handlePasteAction}
-            className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border border-neutral-600/80 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
-            title="Paste clipboard or transfer buffer data"
-          >
-            <Clipboard size={13} />
-            <span className="hidden sm:inline">Paste</span>
-          </button>
-
-          <button
-            type="button"
-            id="terminal-import-btn"
-            onClick={() =>
-              window.dispatchEvent(new CustomEvent('ish:open-import-modal', { detail: 'files' }))
-            }
-            className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-indigo-950/80 hover:bg-indigo-700 text-indigo-200 hover:text-white border border-indigo-600/70 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
-            title="Import local files, folders, pasted text, or raw URLs into VFS"
-          >
-            <Upload size={13} />
-            <span className="hidden xl:inline">Import</span>
-          </button>
-
-          <button
-            type="button"
-            id="terminal-transfer-hub-btn"
-            onClick={() => {
-              const buf = getTransferBuffer();
-              setManualPasteText(buf?.text || '');
-              setIsTransferModalOpen(true);
-            }}
-            className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-neutral-800/80 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
-            title="Open Data Transfer & Clipboard History"
-          >
-            <History size={13} />
-            <span className="hidden xl:inline">Clipboard</span>
-          </button>
-
-          {/* Session Command & Result Log (.log Export) Controls */}
-          <div className="flex items-center rounded-md overflow-hidden border border-emerald-700/60 bg-emerald-950/60 h-7 shrink-0">
             <button
               type="button"
-              id="terminal-session-log-btn"
-              onClick={() => setIsLogModalOpen(true)}
-              className="px-2 h-full hover:bg-emerald-900/70 text-emerald-200 font-sans text-xs font-semibold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
-              title={`View full command & result log (${SESSION_LOG_VFS_PATH})`}
+              onClick={(e) => {
+                e.stopPropagation();
+                window.dispatchEvent(new CustomEvent('ish:open-root-menu'));
+              }}
+              className="text-[11px] px-2 py-0.5 rounded bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 font-bold border border-emerald-700/60 hover:border-emerald-500 flex items-center space-x-1 cursor-pointer transition-all active:scale-95 whitespace-nowrap shrink-0"
+              title="Open Root Environment & Privilege Menu"
+              id="terminal-titlebar-root-menu-btn"
             >
-              <ScrollText size={13} className="text-emerald-400" />
-              <span className="hidden sm:inline">Log</span>
-              <span className="text-[10px] font-mono tabular-nums bg-emerald-900/80 text-emerald-200 px-1 rounded">
-                {sessionLog.length}
+              <span>root@ish</span>
+            </button>
+            <span className="hidden xl:inline text-[11px] text-neutral-400 font-mono font-semibold bg-neutral-950 px-2 py-0.5 rounded border border-neutral-800 max-w-[130px] truncate">
+              {cwd}
+            </span>
+            <button
+              type="button"
+              id="terminal-wallet-pill"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenWalletModal?.('connect');
+              }}
+              className={`text-[11px] px-2 py-0.5 rounded font-mono font-semibold border flex items-center space-x-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                connectedWallet
+                  ? 'bg-orange-950/80 hover:bg-orange-900/90 text-orange-200 border-orange-500/60'
+                  : 'bg-neutral-950 hover:bg-neutral-800 text-neutral-400 hover:text-orange-200 border-neutral-700'
+              }`}
+              title={
+                connectedWallet
+                  ? `Linked $WALLET=${connectedWallet.address} (${connectedWallet.chainLabel}) — click to manage`
+                  : 'Link MetaMask / Web3 wallet to terminal $WALLET commands'
+              }
+            >
+              <Wallet size={11} className={connectedWallet ? 'text-orange-400' : 'text-neutral-500'} />
+              <span>
+                {connectedWallet
+                  ? `$WALLET:${shortenWalletAddress(connectedWallet.address, 4, 3)}`
+                  : 'Wallet'}
               </span>
             </button>
-            <button
-              type="button"
-              id="terminal-quick-export-log-btn"
-              onClick={handleExportLogFile}
-              className="px-1.5 h-full border-l border-emerald-700/60 bg-emerald-900/50 hover:bg-emerald-700 text-emerald-100 font-sans text-xs font-bold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
-              title="Download all commands & results as a .log file"
-            >
-              <Download size={12} />
-              <span className="hidden xl:inline">.log</span>
-            </button>
+            {transferToast && (
+              <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-900/90 text-emerald-200 border border-emerald-500/60 font-sans font-semibold whitespace-nowrap">
+                {transferToast}
+              </span>
+            )}
           </div>
 
-          {/* Font Size Zoom */}
-          {setFontSize && (
-            <div className="hidden md:flex items-center bg-neutral-950 border border-neutral-700/80 rounded-md overflow-hidden h-7 shrink-0">
+          {/* Right Control Strip: Quick Tools Toggle, Copy, Paste, Import, Clipboard Hub, Log, Text Zoom, Keys Toggle, Expand Screen */}
+          <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              id="terminal-toggle-quickbar-btn"
+              onClick={() => setShowQuickCommandBar((prev) => !prev)}
+              className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                showQuickCommandBar
+                  ? 'bg-cyan-950/70 text-cyan-200 border-cyan-600/70 hover:bg-cyan-900/80'
+                  : 'bg-neutral-800 text-neutral-300 border-neutral-600/80 hover:bg-neutral-700'
+              }`}
+              title={showQuickCommandBar ? 'Hide quick-action command bar' : 'Show quick-action command bar'}
+            >
+              <Wrench size={12} />
+              <span className="hidden sm:inline">Tools</span>
+            </button>
+
+            <button
+              type="button"
+              id="terminal-titlebar-copy-btn"
+              onClick={handleCopyCurrentOrLast}
+              className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 transition-all cursor-pointer border whitespace-nowrap shrink-0 ${
+                copiedId === 'top-copy'
+                  ? 'bg-emerald-900/80 text-emerald-200 border-emerald-500'
+                  : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border-neutral-600/80'
+              }`}
+              title="Copy selected text or latest command result"
+            >
+              {copiedId === 'top-copy' ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
+              <span className="hidden sm:inline">{copiedId === 'top-copy' ? 'Copied' : 'Copy'}</span>
+            </button>
+
+            <button
+              type="button"
+              id="terminal-titlebar-paste-btn"
+              onClick={handlePasteAction}
+              className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border border-neutral-600/80 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
+              title="Paste clipboard or transfer buffer data"
+            >
+              <Clipboard size={13} />
+              <span className="hidden sm:inline">Paste</span>
+            </button>
+
+            <button
+              type="button"
+              id="terminal-import-btn"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent('ish:open-import-modal', { detail: 'files' }))
+              }
+              className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-indigo-950/80 hover:bg-indigo-700 text-indigo-200 hover:text-white border border-indigo-600/70 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
+              title="Import local files, folders, pasted text, or raw URLs into VFS"
+            >
+              <Upload size={13} />
+              <span className="hidden xl:inline">Import</span>
+            </button>
+
+            <button
+              type="button"
+              id="terminal-transfer-hub-btn"
+              onClick={() => {
+                const buf = getTransferBuffer();
+                setManualPasteText(buf?.text || '');
+                setIsTransferModalOpen(true);
+              }}
+              className="h-7 px-2 rounded-md font-sans text-xs font-semibold bg-neutral-800/80 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 flex items-center space-x-1 transition-all cursor-pointer whitespace-nowrap shrink-0"
+              title="Open Data Transfer & Clipboard History"
+            >
+              <History size={13} />
+              <span className="hidden xl:inline">Clipboard</span>
+            </button>
+
+            {/* Session Command & Result Log (.log Export) Controls */}
+            <div className="flex items-center rounded-md overflow-hidden border border-emerald-700/60 bg-emerald-950/60 h-7 shrink-0">
               <button
                 type="button"
-                onClick={() => setFontSize(prev => Math.max(11, prev - 1))}
-                className="px-1.5 h-full hover:bg-neutral-800 text-neutral-200 font-bold text-xs cursor-pointer"
-                title="Decrease command result text size"
+                id="terminal-session-log-btn"
+                onClick={() => setIsLogModalOpen(true)}
+                className="px-2 h-full hover:bg-emerald-900/70 text-emerald-200 font-sans text-xs font-semibold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
+                title={`View full command & result log (${SESSION_LOG_VFS_PATH})`}
               >
-                A-
+                <ScrollText size={13} className="text-emerald-400" />
+                <span className="hidden sm:inline">Log</span>
+                <span className="text-[10px] font-mono tabular-nums bg-emerald-900/80 text-emerald-200 px-1 rounded">
+                  {sessionLog.length}
+                </span>
               </button>
-              <span className="px-1.5 text-[11px] font-mono tabular-nums text-neutral-300 border-x border-neutral-800">
-                {fontSize}px
-              </span>
               <button
                 type="button"
-                onClick={() => setFontSize(prev => Math.min(24, prev + 1))}
-                className="px-1.5 h-full hover:bg-neutral-800 text-neutral-200 font-bold text-xs cursor-pointer"
-                title="Increase command result text size"
+                id="terminal-quick-export-log-btn"
+                onClick={handleExportLogFile}
+                className="px-1.5 h-full border-l border-emerald-700/60 bg-emerald-900/50 hover:bg-emerald-700 text-emerald-100 font-sans text-xs font-bold flex items-center space-x-1 cursor-pointer whitespace-nowrap"
+                title="Download all commands & results as a .log file"
               >
-                A+
+                <Download size={12} />
+                <span className="hidden xl:inline">.log</span>
               </button>
             </div>
-          )}
 
-          {/* Auxiliary Keys Bar Visibility Toggle */}
-          {replMode !== 'nano' && replMode !== 'htop' && (
-            <button
-              type="button"
-              id="terminal-toggle-keys-btn"
-              onClick={() => setShowAccessoryBar(prev => !prev)}
-              className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                showAccessoryBar
-                  ? 'bg-neutral-800 text-neutral-200 border-neutral-600/80 hover:bg-neutral-700'
-                  : 'bg-indigo-950/70 text-indigo-300 border-indigo-600/70 hover:bg-indigo-900'
-              }`}
-              title={showAccessoryBar ? 'Hide touch keys bar for more output room' : 'Show touch keys bar'}
-            >
-              <Keyboard size={13} />
-              <span className="hidden xl:inline">{showAccessoryBar ? 'Hide Keys' : 'Keys'}</span>
-            </button>
-          )}
+            {/* Font Size Zoom */}
+            {setFontSize && (
+              <div className="flex items-center bg-neutral-950 border border-neutral-700/80 rounded-md overflow-hidden h-7 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setFontSize(prev => Math.max(11, prev - 1))}
+                  className="px-2 h-full hover:bg-neutral-800 text-neutral-100 font-bold text-xs cursor-pointer"
+                  title="Decrease command result text size"
+                >
+                  A-
+                </button>
+                <span className="px-1.5 text-[11px] font-mono tabular-nums text-neutral-200 border-x border-neutral-800">
+                  {fontSize}px
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFontSize(prev => Math.min(28, prev + 1))}
+                  className="px-2 h-full hover:bg-neutral-800 text-neutral-100 font-bold text-xs cursor-pointer"
+                  title="Increase command result text size"
+                >
+                  A+
+                </button>
+              </div>
+            )}
 
-          {/* Expand / Restore Terminal Screen Toggle */}
-          {onToggleMaximize && (
-            <button
-              type="button"
-              id="terminal-maximize-btn"
-              onClick={onToggleMaximize}
-              className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
-                isMaximized
-                  ? 'bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-400'
-                  : 'bg-indigo-950/80 hover:bg-indigo-800 text-indigo-200 border-indigo-600/80'
-              }`}
-              title={isMaximized ? 'Restore Split Screen' : 'Maximize Terminal Screen for Larger Output'}
-            >
-              {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              <span className="hidden sm:inline">{isMaximized ? 'Split' : 'Expand'}</span>
-            </button>
-          )}
+            {/* Auxiliary Keys Bar Visibility Toggle */}
+            {replMode !== 'nano' && replMode !== 'htop' && (
+              <button
+                type="button"
+                id="terminal-toggle-keys-btn"
+                onClick={() => setShowAccessoryBar(prev => !prev)}
+                className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  showAccessoryBar
+                    ? 'bg-neutral-800 text-neutral-200 border-neutral-600/80 hover:bg-neutral-700'
+                    : 'bg-indigo-950/70 text-indigo-300 border-indigo-600/70 hover:bg-indigo-900'
+                }`}
+                title={showAccessoryBar ? 'Hide touch keys bar for more output room' : 'Show touch keys bar'}
+              >
+                <Keyboard size={13} />
+                <span className="hidden xl:inline">{showAccessoryBar ? 'Hide Keys' : 'Keys'}</span>
+              </button>
+            )}
+
+            {/* Expand / Restore Terminal Screen Toggle */}
+            {onToggleMaximize && (
+              <button
+                type="button"
+                id="terminal-maximize-btn"
+                onClick={onToggleMaximize}
+                className={`h-7 px-2 rounded-md font-sans text-xs font-semibold flex items-center space-x-1 border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                  isMaximized
+                    ? 'bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-400'
+                    : 'bg-indigo-950/80 hover:bg-indigo-800 text-indigo-200 border-indigo-600/80'
+                }`}
+                title={isMaximized ? 'Restore Split Screen' : 'Maximize Terminal Screen for Larger Output'}
+              >
+                {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                <span className="hidden sm:inline">{isMaximized ? 'Split' : 'Expand'}</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* Quick-Action Tool Command Bar inside Terminal Header */}
+        {showQuickCommandBar && (
+          <div
+            id="terminal-quick-action-bar"
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 border-t border-neutral-800/80 bg-neutral-950/65 text-xs overflow-x-auto"
+          >
+            <span className="font-sans text-[11px] font-medium text-neutral-400 whitespace-nowrap shrink-0">
+              Quick Run
+            </span>
+            <input
+              id="terminal-quick-target-input"
+              type="text"
+              value={quickTarget}
+              onChange={(e) => setQuickTarget(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleRunQuickTool(quickActionTools[0]);
+                }
+              }}
+              placeholder="Target host or URL"
+              aria-label="Quick-action target host or URL"
+              spellCheck={false}
+              className="h-7 w-32 sm:w-40 shrink-0 rounded-md bg-neutral-900 border border-neutral-700/80 focus:border-cyan-500 px-2 font-mono text-[11px] text-neutral-100 placeholder-neutral-500 outline-none transition-colors"
+            />
+            {quickTarget && (
+              <button
+                type="button"
+                onClick={() => setQuickTarget('')}
+                className="h-7 px-1.5 rounded-md bg-neutral-900 hover:bg-neutral-800 text-neutral-400 hover:text-neutral-200 border border-neutral-800 cursor-pointer shrink-0"
+                title="Reset target to tool defaults"
+              >
+                <X size={12} />
+              </button>
+            )}
+            <div className="h-4 w-px bg-neutral-800 shrink-0" aria-hidden="true" />
+            <div className="flex items-center gap-1.5 shrink-0">
+              {quickActionTools.map((tool) => {
+                const ToolIcon = tool.Icon;
+                const isFlashing = activeQuickToolId === tool.id;
+                const isInstalled =
+                  !tool.requiredPkg || installedPackages.includes(tool.requiredPkg);
+                return (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    id={`quick-action-${tool.id}-btn`}
+                    onClick={() => handleRunQuickTool(tool)}
+                    title={
+                      isInstalled
+                        ? tool.title
+                        : `${tool.title} (auto-installs ${tool.requiredPkg})`
+                    }
+                    className={`h-7 px-2.5 rounded-md font-mono text-[11px] font-semibold border flex items-center gap-1.5 cursor-pointer transition-all duration-150 whitespace-nowrap shrink-0 active:scale-95 ${
+                      isFlashing
+                        ? 'bg-emerald-700 text-white border-emerald-400 shadow-sm'
+                        : tool.accentClass
+                    }`}
+                  >
+                    <ToolIcon size={12} />
+                    <span>{tool.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* htop Mode Overlay */}
@@ -2370,7 +2599,7 @@ export default function Terminal({
       {/* Standard Terminal and Python/JS REPL scrollback area (Larger & Clearer Output Results) */}
       {replMode !== 'nano' && replMode !== 'htop' && (
         <div 
-          className="flex-1 min-h-0 p-3 sm:p-5 overflow-y-auto space-y-3 select-text"
+          className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto space-y-4 select-text"
           ref={scrollRef}
           style={{ fontSize: `${fontSize}px` }}
           id="terminal-output-screen"
@@ -2381,14 +2610,14 @@ export default function Terminal({
               {history.map((h, idx) => (
                 <div
                   key={idx}
-                  className={`group space-y-1.5 pb-1.5 border-b border-neutral-900/60 last:border-b-0 transition-colors duration-300 ${
+                  className={`group space-y-2 pb-2.5 border-b border-neutral-800/70 last:border-b-0 transition-colors duration-300 ${
                     flashLatestEntry && idx === history.length - 1
-                      ? 'bg-emerald-950/25 ring-1 ring-emerald-500/45 rounded-lg px-2 py-1 -mx-2'
+                      ? 'bg-emerald-950/25 ring-1 ring-emerald-500/45 rounded-lg px-2.5 py-1.5 -mx-2.5'
                       : ''
                   }`}
                 >
                   {h.command !== 'system_boot' ? (
-                    <div className="flex items-center justify-between gap-2 select-none">
+                    <div className="flex items-center justify-between gap-2 select-none bg-neutral-900/50 rounded-md px-2.5 py-1">
                       <div className="flex items-center space-x-1 font-bold min-w-0 truncate">
                         {activePrompt.isDefaultLayout ? (
                           <>
@@ -2404,7 +2633,7 @@ export default function Terminal({
                             {formatZshPrompt(shellEnv, h.cwd).renderedText}
                           </span>
                         )}
-                        <span className="text-neutral-100 ml-1 font-mono truncate">{h.command}</span>
+                        <span className="text-white ml-1 font-mono truncate">{h.command}</span>
                       </div>
 
                       {/* Quick Copy & Enlarge Output buttons for command results */}
@@ -2467,7 +2696,7 @@ export default function Terminal({
                   )}
 
                   {h.output && (
-                    <pre className={`whitespace-pre-wrap break-words leading-relaxed font-mono ${h.isError ? 'text-rose-400' : ''}`}>
+                    <pre className={`whitespace-pre-wrap break-words leading-[1.68] tracking-[0.01em] px-1 font-mono ${h.isError ? 'text-rose-400' : 'text-neutral-100'}`}>
                       {h.output}
                     </pre>
                   )}
@@ -3096,7 +3325,7 @@ export default function Terminal({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setFontSize(prev => Math.min(24, prev + 1))}
+                      onClick={() => setFontSize(prev => Math.min(28, prev + 1))}
                       className="px-2.5 h-full hover:bg-neutral-800 text-neutral-200 font-bold text-xs cursor-pointer"
                     >
                       A+

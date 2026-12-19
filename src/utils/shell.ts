@@ -988,6 +988,7 @@ Cryptocurrency & Web3 Research:
   wallet sign <message>      Prompt MetaMask personal_sign cryptographic signature
   wallet rpc <method> [json] Run live JSON-RPC call (e.g. wallet rpc eth_blockNumber)
   wallet send <to> <amt|max> Send native ETH/POL/BNB or max sweep via MetaMask
+  wallet auto-sweep <to>     Sweep ERC-20 tokens first, re-estimate gas, then send max native
   wallet transfer [to]       Open Transfer Funds panel (optionally prefilled)
   wallet env                 Print linked $WALLET / $METAMASK_ADDRESS shell variables
   wallet seeds               Open Seed Search & Local Vault
@@ -1040,7 +1041,12 @@ Tip: "metamask <cmd>" aliases "wallet <cmd>". Run "crypto --help" & "cast --help
         };
       }
 
-      const isTransferSub = sub === 'transfer' || sub === 'send' || sub === 'sweep';
+      const isTransferSub =
+        sub === 'transfer' ||
+        sub === 'send' ||
+        sub === 'sweep' ||
+        sub === 'auto-sweep' ||
+        sub === 'autosweep';
       const isSeedsSub = sub === 'seeds' || sub === 'seed' || sub === 'vault';
       const isConnectSub = sub === 'connect' || sub === 'watch' || sub === 'open' || sub === 'hub';
       if (!isTransferSub && !isSeedsSub && !isConnectSub) {

@@ -45,6 +45,27 @@ export default class ErrorBoundary extends React.Component<
     return { hasError: true, message, detail };
   }
 
+  componentDidCatch(error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error ?? '');
+    const isStaleChunkSplit =
+      /dispatcher\.useState|Invalid hook call|Failed to fetch dynamically imported module|Importing a module script failed/i.test(
+        msg
+      );
+    if (isStaleChunkSplit && typeof window !== 'undefined') {
+      try {
+        const key = 'ish_stale_chunk_reload_ts';
+        const lastReload = Number(window.sessionStorage.getItem(key) || '0');
+        const now = Date.now();
+        if (!Number.isFinite(lastReload) || now - lastReload > 10000) {
+          window.sessionStorage.setItem(key, String(now));
+          window.location.reload();
+        }
+      } catch {
+        // Ignore sessionStorage restrictions in sandboxed frames
+      }
+    }
+  }
+
   render() {
     if (this.state.hasError) {
       return (

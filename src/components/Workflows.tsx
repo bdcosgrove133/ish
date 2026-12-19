@@ -83,6 +83,7 @@ export default function Workflows({
     onExternalSearchChange?.(val);
   };
   const [expandedWorkflows, setExpandedWorkflows] = useState<Record<string, boolean>>({
+    'crypto-transfer-sequence': true,
     'crypto-rsa-aes': true,
     'crypto-btc-mining': true,
     'hack-recon-surface': true,
@@ -354,8 +355,13 @@ export default function Workflows({
 
     // Execute each runnable step sequentially with pacing for realistic terminal output
     runnableSteps.forEach((step, index) => {
+      const trimmedCmd = step.command.trim();
+      const commandToRun =
+        connectedWallet && /^wallet\s+connect(\s*&&\s*wallet\s+status)?$/i.test(trimmedCmd)
+          ? 'wallet status'
+          : step.command;
       const stepTimer = window.setTimeout(() => {
-        onExecuteCommand(step.command);
+        onExecuteCommand(commandToRun);
         if (index === runnableSteps.length - 1) {
           const endTimer = window.setTimeout(() => setRunningPipelineId(null), 800);
           pipelineTimersRef.current.push(endTimer);
@@ -471,6 +477,21 @@ export default function Workflows({
           </button>
 
           <div className="flex items-center gap-2 shrink-0">
+            {onOpenWalletModal && (
+              <button
+                type="button"
+                id="workflows-connect-wallet-btn"
+                onClick={onOpenWalletModal}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                  connectedWallet
+                    ? 'bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border-neutral-700'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500'
+                }`}
+              >
+                <Wallet size={12} />
+                <span>{connectedWallet ? 'Manage Wallet' : 'Connect Wallet'}</span>
+              </button>
+            )}
             {connectedWallet && (
               <button
                 type="button"
@@ -495,21 +516,6 @@ export default function Workflows({
               >
                 <KeyRound size={12} />
                 <span>Seed Vault</span>
-              </button>
-            )}
-            {onOpenWalletModal && (
-              <button
-                type="button"
-                id="workflows-connect-wallet-btn"
-                onClick={onOpenWalletModal}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-                  connectedWallet
-                    ? 'bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border-neutral-700'
-                    : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500'
-                }`}
-              >
-                <Wallet size={12} />
-                <span>{connectedWallet ? 'Manage Wallet' : 'Connect Wallet'}</span>
               </button>
             )}
             {onOpenTransferModal && (
@@ -1017,35 +1023,10 @@ export default function Workflows({
             >
               All Workflows ({PREMADE_WORKFLOWS.length})
             </button>
-            
-            <button
-              onClick={() => setSelectedCategory('hacking')}
-              className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer ${
-                selectedCategory === 'hacking'
-                  ? 'bg-rose-600 text-white font-bold shadow shadow-rose-950/40'
-                  : 'bg-neutral-950 border border-neutral-800 text-rose-400 hover:bg-rose-950/20'
-              }`}
-            >
-              <ShieldAlert size={13} />
-              <span>Hacking & Recon ({PREMADE_WORKFLOWS.filter(w => w.category === 'hacking').length})</span>
-            </button>
-
-            <button
-              onClick={() => setSelectedCategory('cryptography')}
-              className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer ${
-                selectedCategory === 'cryptography'
-                  ? 'bg-indigo-600 text-white font-bold shadow shadow-indigo-950/40'
-                  : 'bg-neutral-950 border border-neutral-800 text-indigo-400 hover:bg-indigo-950/20'
-              }`}
-            >
-              <Key size={13} />
-              <span>Cryptography & PKI ({PREMADE_WORKFLOWS.filter(w => w.category === 'cryptography').length})</span>
-            </button>
-
             <button
               onClick={() => setSelectedCategory('cryptocurrency')}
               className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer ${
-                selectedCategory === 'cryptocurrency'
+                selectedCategory === 'cryptocurrency' && searchQuery.trim().toLowerCase() !== 'seed'
                   ? 'bg-amber-600 text-white font-bold shadow shadow-amber-950/40'
                   : 'bg-neutral-950 border border-neutral-800 text-amber-400 hover:bg-amber-950/20'
               }`}
@@ -1071,6 +1052,36 @@ export default function Workflows({
             >
               <KeyRound size={13} />
               <span>Seed Phrases</span>
+            </button>
+
+            <button
+              onClick={() => {
+                if (searchQuery.trim().toLowerCase() === 'seed') setSearchQuery('');
+                setSelectedCategory('cryptography');
+              }}
+              className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer ${
+                selectedCategory === 'cryptography' && searchQuery.trim().toLowerCase() !== 'seed'
+                  ? 'bg-indigo-600 text-white font-bold shadow shadow-indigo-950/40'
+                  : 'bg-neutral-950 border border-neutral-800 text-indigo-400 hover:bg-indigo-950/20'
+              }`}
+            >
+              <Key size={13} />
+              <span>Cryptography & PKI ({PREMADE_WORKFLOWS.filter(w => w.category === 'cryptography').length})</span>
+            </button>
+
+            <button
+              onClick={() => {
+                if (searchQuery.trim().toLowerCase() === 'seed') setSearchQuery('');
+                setSelectedCategory('hacking');
+              }}
+              className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-all cursor-pointer ${
+                selectedCategory === 'hacking' && searchQuery.trim().toLowerCase() !== 'seed'
+                  ? 'bg-rose-600 text-white font-bold shadow shadow-rose-950/40'
+                  : 'bg-neutral-950 border border-neutral-800 text-rose-400 hover:bg-rose-950/20'
+              }`}
+            >
+              <ShieldAlert size={13} />
+              <span>Hacking & Recon ({PREMADE_WORKFLOWS.filter(w => w.category === 'hacking').length})</span>
             </button>
           </div>
 
@@ -1280,6 +1291,18 @@ export default function Workflows({
 
                               <div className="flex items-center space-x-1.5 shrink-0">
                                 <button
+                                  onClick={() => handleCopy(step.command)}
+                                  className="p-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
+                                  title="Copy command"
+                                >
+                                  {copiedCmd === step.command ? (
+                                    <CheckCircle size={12} className="text-emerald-400" />
+                                  ) : (
+                                    <Copy size={12} />
+                                  )}
+                                </button>
+
+                                <button
                                   type="button"
                                   onClick={() =>
                                     handleToggleStepFavorite(step.title, step.command, wf.category)
@@ -1303,18 +1326,6 @@ export default function Workflows({
                                         : ''
                                     }
                                   />
-                                </button>
-
-                                <button
-                                  onClick={() => handleCopy(step.command)}
-                                  className="p-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
-                                  title="Copy command"
-                                >
-                                  {copiedCmd === step.command ? (
-                                    <CheckCircle size={12} className="text-emerald-400" />
-                                  ) : (
-                                    <Copy size={12} />
-                                  )}
                                 </button>
 
                                 <button
